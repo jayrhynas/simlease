@@ -8,9 +8,18 @@ struct BoardRow: Identifiable {
     let expired: Bool
 }
 
+/// An unleased simulator anyone (or the next claim) can take.
+struct FreeRow: Identifiable {
+    let id: String
+    let name: String
+    let runtime: String
+    let booted: Bool
+}
+
 @MainActor
 final class LeaseBoard: ObservableObject {
     @Published var rows: [BoardRow] = []
+    @Published var free: [FreeRow] = []
     private var timer: Timer?
     private var gcTimer: Timer?
     private var watcher: DispatchSourceFileSystemObject?
@@ -34,12 +43,25 @@ final class LeaseBoard: ObservableObject {
     }
 
     func refresh() {
-        let result = (try? Allocator().status()) ?? []
+        let inventory = try? Allocator().inventory()
         let now = Date()
-        rows = result.map { row in
+        rows = (inventory?.leased ?? []).map { row in
             BoardRow(id: row.udid, lease: row.lease,
                      booted: row.state == "Booted", expired: row.lease.expiresAt < now)
         }
+        free = (inventory?.free ?? []).map { device in
+            FreeRow(id: device.udid, name: device.name,
+                    runtime: LeaseBoard.runtimeLabel(device.runtime),
+                    booted: device.state == "Booted")
+        }
+    }
+
+    /// "com.apple.CoreSimulator.SimRuntime.iOS-26-0" -> "iOS 26.0"
+    static func runtimeLabel(_ runtime: String) -> String {
+        let short = runtime.components(separatedBy: ".").last ?? runtime
+        guard let dash = short.firstIndex(of: "-") else { return short }
+        return short[..<dash] + " " + short[short.index(after: dash)...]
+            .replacingOccurrences(of: "-", with: ".")
     }
 
     private func watchRegistry() {
@@ -60,6 +82,26 @@ final class LeaseBoard: ObservableObject {
             ? Allocator.lockedName(label: row.lease.label, original: row.lease.originalName)
             : row.lease.originalName
         Focus.bringToFront(udid: row.id, deviceDisplayName: title)
+    }
+
+    func focus(_ row: FreeRow) {
+        Focus.bringToFront(udid: row.id, deviceDisplayName: row.name)
+    }
+
+    func boot(_ row: FreeRow) {
+        offMainThenRefresh { Simctl().boot(row.id) }
+    }
+
+    func shutdown(_ row: FreeRow) {
+        offMainThenRefresh { Simctl().shutdown(row.id) }
+    }
+
+    /// simctl calls block for a second or two — keep them off the menu's thread.
+    private func offMainThenRefresh(_ work: @escaping @Sendable () -> Void) {
+        Task {
+            await Task.detached(priority: .utility, operation: work).value
+            refresh()
+        }
     }
 
     func release(_ row: BoardRow) {

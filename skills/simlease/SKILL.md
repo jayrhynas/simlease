@@ -31,7 +31,7 @@ This machine uses [SimLease](https://github.com/alexissan/simlease) to coordinat
 
 5. **Never touch 🔒 simulators you didn't claim.** A device whose name starts with 🔒 is leased by another agent or session. If no device is free, `simlease claim` creates a fresh one — you never need to take someone else's.
 
-6. **Check the board when confused:** `simlease status` shows every lease (task, device, agent, time left). `simlease focus` brings your simulator's window to the front for the human.
+6. **Check the board when confused:** `simlease status` shows every lease (task, device, agent, time left) and the unleased simulators still free — `simlease status --available` lists just the free pool. `simlease focus` brings your simulator's window to the front for the human.
 
 ## Build integration
 

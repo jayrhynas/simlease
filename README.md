@@ -15,7 +15,7 @@ SimLease fixes both:
 
 - 🔒 **Leases** — an agent claims a simulator and owns it until it releases it (or the lease expires). Other agents automatically get a different device.
 - 🏷️ **Names** — the claimed simulator is renamed, so the window title literally reads `🔒 checkout-redesign · iPhone 17 Pro`. You always know which window is which task.
-- 📋 **A menubar board** — SimLease.app shows every lease (task, device, agent, time left). Click a row to bring that simulator's window to the front.
+- 📋 **A menubar board** — SimLease.app shows every lease (task, device, agent, time left) plus the free simulators still up for grabs. Click a row to bring that simulator's window to the front.
 
 <p align="center">
   <img src="assets/hero.png" alt="Two simulator windows named after their tasks" width="85%">
@@ -41,8 +41,15 @@ $ simlease claim --label "checkout-redesign"
 199D590E-8268-4E3E-A7E3-E13DACF9C0C7
 
 $ simlease status
-checkout-redesign  —  iPhone 17 Pro [Booted]  claude-code  1h 59m left
-    199D590E-8268-4E3E-A7E3-E13DACF9C0C7  /Users/you/dev/my-app
+leased (1)
+  checkout-redesign  —  iPhone 17 Pro [Booted]  claude-code  1h 59m left
+      199D590E-8268-4E3E-A7E3-E13DACF9C0C7  /Users/you/dev/my-app
+
+available (2)
+  iPhone 17 Pro [Shutdown]  iOS 26.0  ← next claim
+      3F1C0B77-1C4E-4A61-9F7C-8B6E2A0D5E11
+  iPad Pro 11-inch (M5) [Shutdown]  iOS 26.0
+      B31A30A2-498E-4926-839F-1F9D113520C1
 
 $ simlease release
 🧹 Released iPhone 17 Pro ("checkout-redesign")
@@ -87,7 +94,8 @@ SimLease.app is a tiny menubar-only app that watches the lease registry:
 </p>
 
 - 🟢 booted / ⚪️ shut down, task label, device, agent, expired flag
-- Click a row → **Focus window**, **Release lease**, or **Copy UDID**
+- Click a leased row → **Focus window**, **Release lease**, or **Copy UDID**
+- An **Available** section lists the free simulators left in the pool (marking the one the next claim takes) → **Boot**, **Focus window**, **Shut down**, or **Copy UDID**. Past five free devices it collapses into a submenu.
 - Reaps expired leases automatically every minute while running — device names are restored without anyone touching the CLI
 - **Run GC** to clean up immediately instead of waiting for the next sweep
 
@@ -98,7 +106,7 @@ SimLease.app is a tiny menubar-only app that watches the lease registry:
 | `simlease claim` | Claim/reuse a simulator for this directory. `--label` (default: git branch), `--agent`, `--device "iPhone 17 Pro"`, `--ttl 2h`, `--no-rename`, `--no-boot`, `--json`. Prints the UDID on stdout. |
 | `simlease release` | Free this directory's sim (or `--udid` / `--label`). Restores the original device name; deletes sims SimLease created. |
 | `simlease renew` | Extend the lease (default `--ttl 2h`). Call it from build scripts as a heartbeat. |
-| `simlease status` | Show all leases: task, device, state, agent, time left. `--json` for machines. |
+| `simlease status` | Show the leases (task, device, state, agent, time left) and the free simulators left in the pool, in the order a claim would take them. `--leased` / `--available` to show one section, `--json` for machines. |
 | `simlease gc` | Reap expired leases and leases whose working directory is gone. |
 | `simlease focus <label\|udid>` | Bring that simulator's window to the front (omit the argument for this directory's sim). |
 

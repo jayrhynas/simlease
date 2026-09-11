@@ -149,6 +149,35 @@ final class AllocatorTests: XCTestCase {
         XCTAssertEqual(rows[0].lease.label, "APP-1")
     }
 
+    func testInventoryListsFreeDevicesInClaimOrder() throws {
+        stubDevices([("AAA", "iPhone 17 Pro", "Shutdown"), ("BBB", "iPad Pro 11-inch", "Shutdown"),
+                     ("CCC", "iPhone 16 Pro", "Booted"), ("DDD", "iPhone 14", "Shutdown")])
+        let inventory = try makeAllocator().inventory()
+        XCTAssertTrue(inventory.leased.isEmpty)
+        XCTAssertEqual(inventory.free.map(\.name),
+                       ["iPhone 17 Pro", "iPhone 16 Pro", "iPhone 14", "iPad Pro 11-inch"])
+        XCTAssertEqual(inventory.free.first(where: { $0.udid == "CCC" })?.state, "Booted")
+    }
+
+    func testInventoryDropsLeasedDevicesFromTheFreePool() throws {
+        let alloc = makeAllocator()
+        _ = try alloc.claim(req("APP-1"))
+        let inventory = try alloc.inventory()
+        XCTAssertEqual(inventory.leased.map(\.udid), ["AAA"])
+        XCTAssertEqual(inventory.free.map(\.udid), ["BBB"])
+    }
+
+    func testInventorySkipsUnavailableDevices() throws {
+        let json = #"""
+        {"devices": {"iOS-26-0": [
+          {"udid": "AAA", "name": "iPhone 17 Pro", "state": "Shutdown", "isAvailable": true},
+          {"udid": "ZZZ", "name": "iPhone 16 Pro", "state": "Shutdown", "isAvailable": false}]}}
+        """#
+        runner.setResponse("xcrun simctl list -j devices",
+                           ProcessResult(status: 0, stdout: json, stderr: ""))
+        XCTAssertEqual(try makeAllocator().inventory().free.map(\.udid), ["AAA"])
+    }
+
     func testParallelClaimsGetDistinctUDIDs() throws {
         stubDevices([("AAA", "iPhone 17 Pro", "Shutdown"), ("BBB", "iPhone 16 Pro", "Shutdown"),
                      ("CCC", "iPhone 15 Pro", "Shutdown"), ("DDD", "iPhone 14", "Shutdown")])
