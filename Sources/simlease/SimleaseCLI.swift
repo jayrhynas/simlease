@@ -40,6 +40,13 @@ func parseTTL(_ raw: String) throws -> TimeInterval {
     throw ValidationError("invalid --ttl '\(raw)' (use 7200, 90m or 2h)")
 }
 
+/// "com.apple.CoreSimulator.SimRuntime.iOS-26-0" -> "iOS 26.0"
+func runtimeLabel(_ runtime: String) -> String {
+    let short = runtime.components(separatedBy: ".").last ?? runtime
+    guard let dash = short.firstIndex(of: "-") else { return short }
+    return short[..<dash] + " " + short[short.index(after: dash)...].replacingOccurrences(of: "-", with: ".")
+}
+
 func remaining(_ lease: Lease, now: Date = Date()) -> String {
     let seconds = Int(lease.expiresAt.timeIntervalSince(now))
     if seconds <= 0 { return "expired" }
@@ -135,28 +142,87 @@ struct Renew: ParsableCommand {
 
 struct Status: ParsableCommand {
     static let configuration = CommandConfiguration(
-        commandName: "status", abstract: "Show all leases.")
+        commandName: "status", abstract: "Show leased simulators and the free ones left in the pool.")
 
-    @Flag(help: "Print the raw registry as JSON.")
+    @Flag(help: "Print the leases and the free pool as JSON.")
     var json = false
 
+    @Flag(name: .customLong("leased"), help: "Show only leased simulators.")
+    var leasedOnly = false
+
+    @Flag(name: .customLong("available"), help: "Show only unleased, available simulators.")
+    var availableOnly = false
+
+    var showsLeased: Bool { !availableOnly }
+    var showsAvailable: Bool { !leasedOnly }
+
+    func validate() throws {
+        if leasedOnly && availableOnly {
+            throw ValidationError("--leased and --available are mutually exclusive")
+        }
+    }
+
     func run() throws {
+        let inventory = try Allocator().inventory()
         if json {
-            let registry = try RegistryStore.load(at: SimLeasePaths.default().registry)
-            let data = try RegistryStore.encoder.encode(registry)
-            print(String(data: data, encoding: .utf8) ?? "{}")
+            print(try StatusJSON(inventory, leased: showsLeased, available: showsAvailable).encoded())
             return
         }
-        let rows = try Allocator().status()
-        if rows.isEmpty {
-            print("(no simulators leased)")
-            return
+        if showsLeased {
+            if inventory.leased.isEmpty {
+                print("leased (0) — no simulators leased")
+            } else {
+                print("leased (\(inventory.leased.count))")
+                for row in inventory.leased {
+                    let state = row.state ?? "missing"
+                    print("  \(row.lease.label)  —  \(row.lease.originalName) [\(state)]  \(row.lease.agent)  \(remaining(row.lease))")
+                    print("      \(row.udid)  \(row.lease.workdir)")
+                }
+            }
         }
-        for row in rows {
-            let state = row.state ?? "missing"
-            print("\(row.lease.label)  —  \(row.lease.originalName) [\(state)]  \(row.lease.agent)  \(remaining(row.lease))")
-            print("    \(row.udid)  \(row.lease.workdir)")
+        if showsLeased && showsAvailable { print("") }
+        if showsAvailable {
+            if inventory.free.isEmpty {
+                print("available (0) — the next claim creates a new simulator")
+            } else {
+                print("available (\(inventory.free.count))")
+                for (index, device) in inventory.free.enumerated() {
+                    let next = index == 0 ? "  ← next claim" : ""
+                    print("  \(device.name) [\(device.state)]  \(runtimeLabel(device.runtime))\(next)")
+                    print("      \(device.udid)")
+                }
+            }
         }
+    }
+}
+
+/// Machine-readable `status --json`: the registry plus the free pool, in claim order.
+struct StatusJSON: Encodable {
+    struct FreeDevice: Encodable {
+        let udid: String
+        let name: String
+        let state: String
+        let runtime: String
+    }
+
+    let schema: Int
+    let leases: [String: Lease]?
+    let available: [FreeDevice]?
+
+    init(_ inventory: Inventory, leased: Bool, available: Bool) {
+        self.schema = inventory.schema
+        self.leases = leased
+            ? Dictionary(uniqueKeysWithValues: inventory.leased.map { ($0.udid, $0.lease) })
+            : nil
+        self.available = available
+            ? inventory.free.map {
+                FreeDevice(udid: $0.udid, name: $0.name, state: $0.state, runtime: $0.runtime)
+            }
+            : nil
+    }
+
+    func encoded() throws -> String {
+        String(data: try RegistryStore.encoder.encode(self), encoding: .utf8) ?? "{}"
     }
 }
 

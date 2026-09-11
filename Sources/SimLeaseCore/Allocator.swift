@@ -53,8 +53,23 @@ public enum AllocatorError: Error, CustomStringConvertible {
     }
 }
 
+public struct LeasedDevice {
+    public let udid: String
+    public let lease: Lease
+    /// simctl state ("Booted", "Shutdown"), or nil when the device is gone.
+    public let state: String?
+}
+
+/// Everything simlease knows about: the leased devices and the free ones
+/// a `claim` could take right now, in the order it would take them.
+public struct Inventory {
+    public let schema: Int
+    public let leased: [LeasedDevice]
+    public let free: [Device]
+}
+
 public struct Allocator {
-    public static let defaultPreferred = ["iPhone 17 Pro", "iPhone 16 Pro", "iPhone 15 Pro"]
+    public static let defaultPreferred = ["iPhone 18 Pro", "iPhone 17 Pro", "iPhone 16 Pro", "iPhone 15 Pro"]
     static let gcGrace: TimeInterval = 60
 
     let simctl: Simctl
@@ -73,6 +88,21 @@ public struct Allocator {
 
     public static func lockedName(label: String, original: String) -> String {
         "🔒 \(label) · \(original)"
+    }
+
+    /// Lower is claimed first: named preferences, then any iPhone, then the rest.
+    static func rank(_ name: String, in preferred: [String]) -> Int {
+        if let index = preferred.firstIndex(of: name) { return index }
+        return name.contains("iPhone") ? preferred.count : preferred.count + 1
+    }
+
+    func claimOrder(_ devices: [Device]) -> [Device] {
+        devices.sorted {
+            let left = Allocator.rank($0.name, in: preferred)
+            let right = Allocator.rank($1.name, in: preferred)
+            if left != right { return left < right }
+            return $0.name == $1.name ? $0.udid < $1.udid : $0.name < $1.name
+        }
     }
 
     func withLock<T>(_ body: () throws -> T) throws -> T {
@@ -129,18 +159,13 @@ public struct Allocator {
                                    reused: true, created: false)
             }
 
-            let available = try simctl.devices(availableOnly: true)
-                .filter { $0.isAvailable && registry.leases[$0.udid] == nil }
+            let free = claimOrder(try simctl.devices(availableOnly: true)
+                .filter { $0.isAvailable && registry.leases[$0.udid] == nil })
             let order = request.deviceName.map { [$0] } ?? preferred
-            var chosen: Device?
-            for name in order {
-                if let device = available.first(where: { $0.name == name }) {
-                    chosen = device
-                    break
-                }
-            }
-            if chosen == nil, request.deviceName == nil {
-                chosen = available.first(where: { $0.name.contains("iPhone") }) ?? available.first
+            let chosen: Device? = if let name = request.deviceName {
+                free.first { $0.name == name }
+            } else {
+                free.first
             }
 
             if let device = chosen {
@@ -214,14 +239,19 @@ public struct Allocator {
         }
     }
 
-    public func status() throws -> [(udid: String, lease: Lease, state: String?)] {
+    public func inventory() throws -> Inventory {
         let registry = try RegistryStore.load(at: paths.registry)
+        let devices = (try? simctl.devices(availableOnly: false)) ?? []
         var states: [String: String] = [:]
-        for device in (try? simctl.devices(availableOnly: false)) ?? [] {
-            states[device.udid] = device.state
-        }
-        return registry.leases
+        for device in devices { states[device.udid] = device.state }
+        let leased = registry.leases
             .sorted { $0.value.claimedAt < $1.value.claimedAt }
-            .map { ($0.key, $0.value, states[$0.key]) }
+            .map { LeasedDevice(udid: $0.key, lease: $0.value, state: states[$0.key]) }
+        let free = claimOrder(devices.filter { $0.isAvailable && registry.leases[$0.udid] == nil })
+        return Inventory(schema: registry.schema, leased: leased, free: free)
+    }
+
+    public func status() throws -> [LeasedDevice] {
+        try inventory().leased
     }
 }
