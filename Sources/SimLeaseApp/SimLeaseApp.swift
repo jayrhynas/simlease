@@ -6,6 +6,7 @@ import SimLeaseCore
 struct SimLeaseApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
     @StateObject private var board = LeaseBoard()
+    @StateObject private var loginItem = LoginItem()
 
     var body: some Scene {
         MenuBarExtra {
@@ -32,6 +33,12 @@ struct SimLeaseApp: App {
             Divider()
             Button("Run GC") { board.runGC() }
             Button("Refresh") { board.refresh() }
+            Divider()
+            Toggle("Launch at Login", isOn: Binding(
+                get: { loginItem.isEnabled },
+                set: { loginItem.setEnabled($0) }
+            ))
+            .onAppear { loginItem.refresh() }
             Divider()
             Button("Quit SimLease") { NSApplication.shared.terminate(nil) }
         } label: {
