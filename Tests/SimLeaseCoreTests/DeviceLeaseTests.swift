@@ -72,7 +72,7 @@ final class DeviceLeaseTests: XCTestCase {
     }
 
     func testDevicectlFailureMeansNoDevices() {
-        runner.setResponse("xcrun devicectl", ProcessResult(status: 1, stdout: "", stderr: "no xcode"))
+        runner.setResponse("xcrun devicectl list devices", ProcessResult(status: 1, stdout: "", stderr: "no xcode"))
         XCTAssertEqual(Devicectl(runner: runner).devices(), [])
     }
 
