@@ -36,8 +36,9 @@ func parseTTL(_ raw: String) throws -> TimeInterval {
     let value = raw.lowercased()
     if value.hasSuffix("h"), let hours = Double(value.dropLast()) { return hours * 3600 }
     if value.hasSuffix("m"), let minutes = Double(value.dropLast()) { return minutes * 60 }
+    if value.hasSuffix("s"), let seconds = Double(value.dropLast()) { return seconds }
     if let seconds = Double(value) { return seconds }
-    throw ValidationError("invalid --ttl '\(raw)' (use 7200, 90m or 2h)")
+    throw ValidationError("invalid --ttl '\(raw)' (use 7200, 30s, 90m or 2h)")
 }
 
 /// "com.apple.CoreSimulator.SimRuntime.iOS-26-0" -> "iOS 26.0"
@@ -57,14 +58,14 @@ func remaining(_ lease: Lease, now: Date = Date()) -> String {
 struct Simlease: ParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "simlease",
-        abstract: "Lease iOS simulators to AI agents — locks, task names and TTLs.",
+        abstract: "Lease iOS simulators and physical devices to AI agents — locks, task names and TTLs.",
         subcommands: [Claim.self, Release.self, Renew.self, Status.self, GC.self, FocusCommand.self],
         defaultSubcommand: Claim.self)
 }
 
 struct Claim: ParsableCommand {
     static let configuration = CommandConfiguration(
-        commandName: "claim", abstract: "Claim or reuse a simulator for this directory.")
+        commandName: "claim", abstract: "Claim or reuse a simulator (or, with --physical, a device) for this directory.")
 
     @Option(help: "Task label shown in the simulator window title (default: git branch).")
     var label: String?
@@ -72,8 +73,14 @@ struct Claim: ParsableCommand {
     @Option(help: "Agent name recorded in the lease (default: detected from env).")
     var agent: String?
 
-    @Option(help: "Exact device name to claim, e.g. 'iPhone 17 Pro'.")
+    @Option(help: "Exact device name to claim, e.g. 'iPhone 17 Pro'. With --physical, a device name or hardware UDID.")
     var device: String?
+
+    @Flag(help: "Claim a physical iPhone or iPad paired with this Mac instead of a simulator. Prints its hardware UDID.")
+    var physical = false
+
+    @Option(help: "With --physical: if the device is leased elsewhere, wait up to this long (e.g. 10m) for it to free up.")
+    var wait: String?
 
     @Option(help: "Lease duration: 7200, 90m or 2h (default 2h).")
     var ttl: String = "2h"
@@ -87,7 +94,13 @@ struct Claim: ParsableCommand {
     @Flag(help: "Do not boot the simulator after claiming.")
     var noBoot = false
 
+    func validate() throws {
+        if !physical, wait != nil { throw ValidationError("--wait only applies to --physical claims") }
+        if physical, noRename { throw ValidationError("--no-rename doesn't apply to --physical — devices are never renamed") }
+    }
+
     func run() throws {
+        if physical { return try claimPhysical() }
         let request = ClaimRequest(
             label: label ?? defaultLabel(), agent: agent ?? defaultAgent(),
             workdir: currentWorkdir(), deviceName: device,
@@ -104,9 +117,47 @@ struct Claim: ParsableCommand {
     }
 }
 
+extension Claim {
+    func claimPhysical() throws {
+        let request = DeviceClaimRequest(
+            label: label ?? defaultLabel(), agent: agent ?? defaultAgent(),
+            workdir: currentWorkdir(), device: device, ttl: try parseTTL(ttl))
+        let deadline = Date().addingTimeInterval(try wait.map(parseTTL) ?? 0)
+        var announced = false
+        let result: DeviceClaimResult
+        while true {
+            do {
+                result = try Allocator().claimDevice(request)
+                break
+            } catch AllocatorError.physicalDeviceBusy(let detail) where Date() < deadline {
+                if !announced {
+                    stderrPrint("⏳ \(detail) — waiting up to \(wait ?? "")")
+                    announced = true
+                }
+                Thread.sleep(forTimeInterval: 5)
+            }
+        }
+        let verb = result.reused ? "Reusing" : "Assigned"
+        stderrPrint("📱 \(verb) \(result.name) (\(result.model)) for \"\(request.label)\"")
+        if !result.reachable {
+            stderrPrint("simlease: \(result.name) isn't reachable right now — connect or unlock it before installing")
+        }
+        if json {
+            let payload: [String: Any] = [
+                "udid": result.udid, "device": result.name, "model": result.model,
+                "label": request.label, "reused": result.reused, "reachable": result.reachable,
+            ]
+            let data = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
+            print(String(data: data, encoding: .utf8) ?? "{}")
+        } else {
+            print(result.udid)
+        }
+    }
+}
+
 struct Release: ParsableCommand {
     static let configuration = CommandConfiguration(
-        commandName: "release", abstract: "Release this directory's simulator.")
+        commandName: "release", abstract: "Release this directory's simulator and physical device.")
 
     @Option(help: "Release by UDID instead of the current directory.")
     var udid: String?
@@ -114,35 +165,57 @@ struct Release: ParsableCommand {
     @Option(help: "Release by task label instead of the current directory.")
     var label: String?
 
+    @Flag(help: "Release only the physical device lease.")
+    var physical = false
+
+    @Flag(help: "Release only the simulator lease.")
+    var simulator = false
+
+    func validate() throws {
+        if physical && simulator { throw ValidationError("--physical and --simulator are mutually exclusive") }
+    }
+
     func run() throws {
         let workdir = (udid == nil && label == nil) ? currentWorkdir() : nil
-        guard let lease = try Allocator().release(workdir: workdir, udid: udid, label: label) else {
-            stderrPrint("simlease: nothing to release")
-            return
+        let allocator = Allocator()
+        var released = false
+        if !physical, let lease = try allocator.release(workdir: workdir, udid: udid, label: label) {
+            stderrPrint("🧹 Released \(lease.originalName) (\"\(lease.label)\")")
+            released = true
         }
-        stderrPrint("🧹 Released \(lease.originalName) (\"\(lease.label)\")")
+        if !simulator, let lease = try allocator.releaseDevice(workdir: workdir, udid: udid, label: label) {
+            stderrPrint("🧹 Released 📱 \(lease.originalName) (\"\(lease.label)\")")
+            released = true
+        }
+        if !released { stderrPrint("simlease: nothing to release") }
     }
 }
 
 struct Renew: ParsableCommand {
     static let configuration = CommandConfiguration(
-        commandName: "renew", abstract: "Extend this directory's lease.")
+        commandName: "renew", abstract: "Extend this directory's simulator and device leases.")
 
     @Option(help: "New lease duration: 7200, 90m or 2h (default 2h).")
     var ttl: String = "2h"
 
     func run() throws {
-        guard let lease = try Allocator().renew(workdir: currentWorkdir(), ttl: try parseTTL(ttl)) else {
+        let allocator = Allocator()
+        let workdir = currentWorkdir()
+        let duration = try parseTTL(ttl)
+        let simulator = try allocator.renew(workdir: workdir, ttl: duration)
+        let device = try allocator.renewDevice(workdir: workdir, ttl: duration)
+        if let simulator { stderrPrint("🔒 Renewed \"\(simulator.label)\" — \(remaining(simulator))") }
+        if let device { stderrPrint("📱 Renewed \(device.originalName) — \(remaining(device))") }
+        if simulator == nil && device == nil {
             stderrPrint("simlease: no lease for this directory — run 'simlease claim'")
             throw ExitCode(1)
         }
-        stderrPrint("🔒 Renewed \"\(lease.label)\" — \(remaining(lease))")
     }
 }
 
 struct Status: ParsableCommand {
     static let configuration = CommandConfiguration(
-        commandName: "status", abstract: "Show leased simulators and the free ones left in the pool.")
+        commandName: "status", abstract: "Show leased simulators and devices, and the free ones left in the pool.")
 
     @Flag(help: "Print the leases and the free pool as JSON.")
     var json = false
@@ -193,6 +266,31 @@ struct Status: ParsableCommand {
                 }
             }
         }
+        printPhysical(inventory)
+    }
+
+    /// Only shown on Macs that have physical devices paired or leased.
+    func printPhysical(_ inventory: Inventory) {
+        guard !inventory.leasedPhysical.isEmpty || !inventory.freePhysical.isEmpty else { return }
+        if showsLeased {
+            print("")
+            print("devices leased (\(inventory.leasedPhysical.count))")
+            for row in inventory.leasedPhysical {
+                let state = row.device.map { $0.reachable ? "connected" : "unreachable" } ?? "unpaired"
+                print("  \(row.lease.label)  —  📱 \(row.lease.originalName) [\(state)]  \(row.lease.agent)  \(remaining(row.lease))")
+                print("      \(row.udid)  \(row.lease.workdir)")
+            }
+        }
+        if showsAvailable {
+            print("")
+            print("devices available (\(inventory.freePhysical.count))")
+            for (index, device) in inventory.freePhysical.enumerated() {
+                let next = index == 0 && device.reachable ? "  ← next claim --physical" : ""
+                let state = device.reachable ? "connected" : "unreachable"
+                print("  📱 \(device.name) [\(state)]  \(device.model) · iOS \(device.osVersion)\(next)")
+                print("      \(device.udid)")
+            }
+        }
     }
 }
 
@@ -205,12 +303,31 @@ struct StatusJSON: Encodable {
         let runtime: String
     }
 
+    struct FreePhysicalDevice: Encodable {
+        let udid: String
+        let name: String
+        let model: String
+        let osVersion: String
+        let reachable: Bool
+    }
+
     let schema: Int
     let leases: [String: Lease]?
     let available: [FreeDevice]?
+    let deviceLeases: [String: Lease]?
+    let availableDevices: [FreePhysicalDevice]?
 
     init(_ inventory: Inventory, leased: Bool, available: Bool) {
         self.schema = inventory.schema
+        self.deviceLeases = leased
+            ? Dictionary(uniqueKeysWithValues: inventory.leasedPhysical.map { ($0.udid, $0.lease) })
+            : nil
+        self.availableDevices = available
+            ? inventory.freePhysical.map {
+                FreePhysicalDevice(udid: $0.udid, name: $0.name, model: $0.model,
+                                   osVersion: $0.osVersion, reachable: $0.reachable)
+            }
+            : nil
         self.leases = leased
             ? Dictionary(uniqueKeysWithValues: inventory.leased.map { ($0.udid, $0.lease) })
             : nil

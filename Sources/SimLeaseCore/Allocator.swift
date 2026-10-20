@@ -10,7 +10,9 @@ public struct SimLeasePaths {
     }
 
     public static func `default`() -> SimLeasePaths {
-        let base = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".simlease")
+        // SIMLEASE_HOME points the CLI at a scratch registry (for trying things out).
+        let base = ProcessInfo.processInfo.environment["SIMLEASE_HOME"].map { URL(fileURLWithPath: $0) }
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".simlease")
         return SimLeasePaths(registry: base.appendingPathComponent("registry.json"),
                              lock: base.appendingPathComponent("lock"))
     }
@@ -35,6 +37,35 @@ public struct ClaimRequest {
     }
 }
 
+/// A request for a physical iPhone or iPad. Devices can't be created or renamed,
+/// so the lease is purely a lock: one directory installs on the device at a time.
+public struct DeviceClaimRequest {
+    public var label: String
+    public var agent: String
+    public var workdir: String
+    /// Device name ("Jayson's iPhone") or hardware UDID; nil takes any reachable free device.
+    public var device: String?
+    public var ttl: TimeInterval
+
+    public init(label: String, agent: String, workdir: String,
+                device: String? = nil, ttl: TimeInterval = 7200) {
+        self.label = label
+        self.agent = agent
+        self.workdir = workdir
+        self.device = device
+        self.ttl = ttl
+    }
+}
+
+public struct DeviceClaimResult {
+    public let udid: String
+    public let name: String
+    public let model: String
+    public let reused: Bool
+    /// False when the device was claimed by name while it is unplugged or off the network.
+    public let reachable: Bool
+}
+
 public struct ClaimResult {
     public let udid: String
     public let deviceName: String
@@ -44,11 +75,21 @@ public struct ClaimResult {
 
 public enum AllocatorError: Error, CustomStringConvertible {
     case noDeviceAvailable(String)
+    /// Every matching physical device is leased by another directory.
+    case physicalDeviceBusy(String)
+    case noPhysicalDevice(String)
+    case alreadyHoldsPhysicalDevice(String)
 
     public var description: String {
         switch self {
         case .noDeviceAvailable(let detail):
             return "simlease: no simulator available — \(detail)"
+        case .physicalDeviceBusy(let detail):
+            return "simlease: device busy — \(detail)"
+        case .noPhysicalDevice(let detail):
+            return "simlease: no physical device available — \(detail)"
+        case .alreadyHoldsPhysicalDevice(let detail):
+            return "simlease: \(detail)"
         }
     }
 }
@@ -60,12 +101,22 @@ public struct LeasedDevice {
     public let state: String?
 }
 
+public struct LeasedPhysicalDevice {
+    public let udid: String
+    public let lease: Lease
+    /// Nil when the device is no longer paired with this Mac.
+    public let device: PhysicalDevice?
+}
+
 /// Everything simlease knows about: the leased devices and the free ones
 /// a `claim` could take right now, in the order it would take them.
 public struct Inventory {
     public let schema: Int
     public let leased: [LeasedDevice]
     public let free: [Device]
+    public let leasedPhysical: [LeasedPhysicalDevice]
+    /// Unleased paired devices, reachable ones first in the order `claim --physical` takes them.
+    public let freePhysical: [PhysicalDevice]
 }
 
 public struct Allocator {
@@ -73,14 +124,17 @@ public struct Allocator {
     static let gcGrace: TimeInterval = 60
 
     let simctl: Simctl
+    let devicectl: Devicectl
     let paths: SimLeasePaths
     let preferred: [String]
     let now: () -> Date
 
-    public init(simctl: Simctl = Simctl(), paths: SimLeasePaths = .default(),
+    public init(simctl: Simctl = Simctl(), devicectl: Devicectl = Devicectl(),
+                paths: SimLeasePaths = .default(),
                 preferred: [String] = Allocator.defaultPreferred,
                 now: @escaping () -> Date = { Date() }) {
         self.simctl = simctl
+        self.devicectl = devicectl
         self.paths = paths
         self.preferred = preferred
         self.now = now
@@ -94,6 +148,16 @@ public struct Allocator {
     static func rank(_ name: String, in preferred: [String]) -> Int {
         if let index = preferred.firstIndex(of: name) { return index }
         return name.contains("iPhone") ? preferred.count : preferred.count + 1
+    }
+
+    /// Reachable before unreachable, iPhones before iPads, then by name.
+    static func physicalClaimOrder(_ devices: [PhysicalDevice]) -> [PhysicalDevice] {
+        devices.sorted {
+            if $0.reachable != $1.reachable { return $0.reachable }
+            let leftPhone = $0.family == "iPhone", rightPhone = $1.family == "iPhone"
+            if leftPhone != rightPhone { return leftPhone }
+            return $0.name == $1.name ? $0.udid < $1.udid : $0.name < $1.name
+        }
     }
 
     func claimOrder(_ devices: [Device]) -> [Device] {
@@ -135,7 +199,24 @@ public struct Allocator {
             registry.leases.removeValue(forKey: udid)
             freed.append(udid)
         }
+        // A phone that's unplugged or off the network is still the same phone, so
+        // physical leases end only by TTL or a deleted worktree, never by absence.
+        for (udid, lease) in registry.devices where isDead(lease) {
+            registry.devices.removeValue(forKey: udid)
+            freed.append(udid)
+        }
         return freed.sorted()
+    }
+
+    func isDead(_ lease: Lease) -> Bool {
+        let pastGrace = now().timeIntervalSince(lease.claimedAt) > Allocator.gcGrace
+        return lease.expiresAt < now()
+            || (pastGrace && !FileManager.default.fileExists(atPath: lease.workdir))
+    }
+
+    static func holder(_ lease: Lease, name: String, now: Date) -> String {
+        let minutes = max(0, Int(lease.expiresAt.timeIntervalSince(now)) / 60)
+        return "\(name) is leased to \"\(lease.label)\" (\(lease.agent), \(lease.workdir), \(minutes)m left)"
     }
 
     public func claim(_ request: ClaimRequest) throws -> ClaimResult {
@@ -199,6 +280,99 @@ public struct Allocator {
         }
     }
 
+    public func claimDevice(_ request: DeviceClaimRequest) throws -> DeviceClaimResult {
+        try withLock {
+            var registry = try RegistryStore.load(at: paths.registry)
+            _ = reap(&registry, present: try simctl.devices(availableOnly: false))
+            let paired = devicectl.devices()
+            let matches: (PhysicalDevice) -> Bool = { device in
+                guard let wanted = request.device else { return true }
+                return device.name == wanted || device.udid.caseInsensitiveCompare(wanted) == .orderedSame
+            }
+
+            if let (udid, lease) = registry.devices.first(where: { $0.value.workdir == request.workdir }) {
+                let device = paired.first { $0.udid == udid }
+                if let wanted = request.device, let device, !matches(device) {
+                    throw AllocatorError.alreadyHoldsPhysicalDevice(
+                        "this directory already holds \(lease.originalName) — run 'simlease release --physical' before claiming \(wanted)")
+                }
+                var renewed = lease
+                renewed.label = request.label
+                renewed.agent = request.agent
+                renewed.expiresAt = now().addingTimeInterval(request.ttl)
+                registry.devices[udid] = renewed
+                try RegistryStore.save(registry, to: paths.registry)
+                return DeviceClaimResult(udid: udid, name: lease.originalName,
+                                         model: device?.model ?? "?", reused: true,
+                                         reachable: device?.reachable ?? false)
+            }
+
+            let candidates = Allocator.physicalClaimOrder(paired.filter(matches))
+            let free = candidates.filter { registry.devices[$0.udid] == nil }
+            // Named claims may take an unreachable device (it may be about to be plugged in);
+            // an open claim only takes one it can install on right now.
+            let chosen = request.device == nil ? free.first(where: \.reachable) : free.first
+
+            guard let device = chosen else {
+                let busy = candidates.compactMap { device in
+                    registry.devices[device.udid].map {
+                        Allocator.holder($0, name: device.name, now: now())
+                    }
+                }
+                if !busy.isEmpty, request.device != nil || candidates.contains(where: \.reachable) {
+                    throw AllocatorError.physicalDeviceBusy(busy.joined(separator: "; "))
+                }
+                if let wanted = request.device {
+                    let names = paired.map(\.name).joined(separator: ", ")
+                    throw AllocatorError.noPhysicalDevice(
+                        "nothing paired matches '\(wanted)' (paired: \(names.isEmpty ? "none" : names))")
+                }
+                throw AllocatorError.noPhysicalDevice(
+                    paired.isEmpty
+                        ? "no iPhone or iPad is paired with this Mac"
+                        : "none of the paired devices is reachable — connect or unlock one, or name it with --device")
+            }
+
+            registry.devices[device.udid] = Lease(
+                label: request.label, agent: request.agent, workdir: request.workdir,
+                originalName: device.name, renamed: false, created: false,
+                claimedAt: now(), expiresAt: now().addingTimeInterval(request.ttl))
+            try RegistryStore.save(registry, to: paths.registry)
+            return DeviceClaimResult(udid: device.udid, name: device.name, model: device.model,
+                                     reused: false, reachable: device.reachable)
+        }
+    }
+
+    /// Releases a physical device lease by directory, hardware UDID or label.
+    public func releaseDevice(workdir: String?, udid: String?, label: String?) throws -> Lease? {
+        try withLock {
+            var registry = try RegistryStore.load(at: paths.registry)
+            let entry = registry.devices.first { entryUDID, lease in
+                if let udid { return entryUDID.caseInsensitiveCompare(udid) == .orderedSame }
+                if let label { return lease.label == label }
+                return lease.workdir == workdir
+            }
+            guard let (foundUDID, lease) = entry else { return nil }
+            registry.devices.removeValue(forKey: foundUDID)
+            try RegistryStore.save(registry, to: paths.registry)
+            return lease
+        }
+    }
+
+    public func renewDevice(workdir: String, ttl: TimeInterval) throws -> Lease? {
+        try withLock {
+            var registry = try RegistryStore.load(at: paths.registry)
+            guard let (udid, lease) = registry.devices.first(where: { $0.value.workdir == workdir }) else {
+                return nil
+            }
+            var renewed = lease
+            renewed.expiresAt = now().addingTimeInterval(ttl)
+            registry.devices[udid] = renewed
+            try RegistryStore.save(registry, to: paths.registry)
+            return renewed
+        }
+    }
+
     public func release(workdir: String?, udid: String?, label: String?) throws -> Lease? {
         try withLock {
             var registry = try RegistryStore.load(at: paths.registry)
@@ -248,7 +422,16 @@ public struct Allocator {
             .sorted { $0.value.claimedAt < $1.value.claimedAt }
             .map { LeasedDevice(udid: $0.key, lease: $0.value, state: states[$0.key]) }
         let free = claimOrder(devices.filter { $0.isAvailable && registry.leases[$0.udid] == nil })
-        return Inventory(schema: registry.schema, leased: leased, free: free)
+        let paired = devicectl.devices()
+        let leasedPhysical = registry.devices
+            .sorted { $0.value.claimedAt < $1.value.claimedAt }
+            .map { entry in
+                LeasedPhysicalDevice(udid: entry.key, lease: entry.value,
+                                     device: paired.first { $0.udid == entry.key })
+            }
+        let freePhysical = Allocator.physicalClaimOrder(paired.filter { registry.devices[$0.udid] == nil })
+        return Inventory(schema: registry.schema, leased: leased, free: free,
+                         leasedPhysical: leasedPhysical, freePhysical: freePhysical)
     }
 
     public func status() throws -> [LeasedDevice] {

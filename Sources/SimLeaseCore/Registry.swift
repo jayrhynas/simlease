@@ -25,9 +25,34 @@ public struct Lease: Codable, Equatable {
 
 public struct Registry: Codable, Equatable {
     public var schema: Int
+    /// Simulator leases, keyed by simulator UDID.
     public var leases: [String: Lease]
+    /// Physical device leases, keyed by hardware UDID.
+    public var devices: [String: Lease]
 
-    public static let empty = Registry(schema: 1, leases: [:])
+    public static let empty = Registry(schema: 1, leases: [:], devices: [:])
+    /// The newest schema this build reads.
+    public static let currentSchema = 2
+
+    public init(schema: Int, leases: [String: Lease], devices: [String: Lease] = [:]) {
+        self.schema = schema
+        self.leases = leases
+        self.devices = devices
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        schema = try container.decode(Int.self, forKey: .schema)
+        leases = try container.decode([String: Lease].self, forKey: .leases)
+        devices = try container.decodeIfPresent([String: Lease].self, forKey: .devices) ?? [:]
+    }
+
+    /// Schema 2 adds `devices`. Builds that only know schema 1 would treat a device
+    /// lease as a vanished simulator, or drop the map on their next save, so the
+    /// registry only claims schema 2 while it actually holds a device lease.
+    var schemaForSaving: Int {
+        devices.isEmpty ? 1 : 2
+    }
 }
 
 public enum RegistryError: Error, CustomStringConvertible {
@@ -61,7 +86,7 @@ public enum RegistryStore {
         guard let data = try? Data(contentsOf: url) else { return .empty }
         do {
             let registry = try decoder.decode(Registry.self, from: data)
-            guard registry.schema <= 1 else { throw RegistryError.unsupportedSchema(registry.schema) }
+            guard registry.schema <= Registry.currentSchema else { throw RegistryError.unsupportedSchema(registry.schema) }
             return registry
         } catch let error as RegistryError {
             throw error
@@ -76,6 +101,8 @@ public enum RegistryStore {
     public static func save(_ registry: Registry, to url: URL) throws {
         try FileManager.default.createDirectory(
             at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        var registry = registry
+        registry.schema = registry.schemaForSaving
         let data = try encoder.encode(registry)
         let tmp = url.deletingLastPathComponent()
             .appendingPathComponent(url.lastPathComponent + ".tmp")
