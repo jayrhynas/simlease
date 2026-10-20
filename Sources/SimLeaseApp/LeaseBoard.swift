@@ -16,10 +16,28 @@ struct FreeRow: Identifiable {
     let booted: Bool
 }
 
+/// A leased iPhone or iPad.
+struct DeviceRow: Identifiable {
+    let id: String
+    let lease: Lease
+    let reachable: Bool
+    let expired: Bool
+}
+
+/// A paired iPhone or iPad nobody holds.
+struct FreeDeviceRow: Identifiable {
+    let id: String
+    let name: String
+    let model: String
+    let reachable: Bool
+}
+
 @MainActor
 final class LeaseBoard: ObservableObject {
     @Published var rows: [BoardRow] = []
     @Published var free: [FreeRow] = []
+    @Published var devices: [DeviceRow] = []
+    @Published var freeDevices: [FreeDeviceRow] = []
     private var timer: Timer?
     private var gcTimer: Timer?
     private var watcher: DispatchSourceFileSystemObject?
@@ -53,6 +71,14 @@ final class LeaseBoard: ObservableObject {
             FreeRow(id: device.udid, name: device.name,
                     runtime: LeaseBoard.runtimeLabel(device.runtime),
                     booted: device.state == "Booted")
+        }
+        devices = (inventory?.leasedPhysical ?? []).map { row in
+            DeviceRow(id: row.udid, lease: row.lease,
+                      reachable: row.device?.reachable ?? false, expired: row.lease.expiresAt < now)
+        }
+        freeDevices = (inventory?.freePhysical ?? []).map { device in
+            FreeDeviceRow(id: device.udid, name: device.name, model: device.model,
+                          reachable: device.reachable)
         }
     }
 
@@ -106,6 +132,11 @@ final class LeaseBoard: ObservableObject {
 
     func release(_ row: BoardRow) {
         _ = try? Allocator().release(workdir: nil, udid: row.id, label: nil)
+        refresh()
+    }
+
+    func release(_ row: DeviceRow) {
+        _ = try? Allocator().releaseDevice(workdir: nil, udid: row.id, label: nil)
         refresh()
     }
 

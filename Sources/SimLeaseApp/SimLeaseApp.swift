@@ -30,6 +30,10 @@ struct SimLeaseApp: App {
                 // A Mac with every device type installed would flood the menu.
                 Menu { freeRows } label: { Text("Available (\(board.free.count))") }
             }
+            if !board.devices.isEmpty || !board.freeDevices.isEmpty {
+                Divider()
+                deviceRows
+            }
             Divider()
             Button("Run GC") { board.runGC() }
             Button("Refresh") { board.refresh() }
@@ -63,6 +67,35 @@ struct SimLeaseApp: App {
                 Text(freeTitle(row, next: index == 0))
             }
         }
+    }
+
+    /// Physical devices: who holds each one, then the paired ones nobody holds.
+    @ViewBuilder var deviceRows: some View {
+        Text(board.devices.isEmpty ? "Devices leased — none" : "Devices leased (\(board.devices.count))")
+        ForEach(board.devices) { row in
+            Menu {
+                Button("Release lease") { board.release(row) }
+                Button("Copy UDID") { copy(row.id) }
+            } label: {
+                Text(deviceTitle(row))
+            }
+        }
+        if !board.freeDevices.isEmpty {
+            Text("Devices available (\(board.freeDevices.count))")
+            ForEach(board.freeDevices) { row in
+                Menu {
+                    Button("Copy UDID") { copy(row.id) }
+                } label: {
+                    Text("\(row.reachable ? "📱" : "💤") \(row.name) · \(row.model)")
+                }
+            }
+        }
+    }
+
+    func deviceTitle(_ row: DeviceRow) -> String {
+        let dot = row.reachable ? "📱" : "💤"
+        let expired = row.expired ? " (expired)" : ""
+        return "\(dot) \(row.lease.label) — \(row.lease.originalName)\(expired) · \(row.lease.agent)"
     }
 
     func rowTitle(_ row: BoardRow) -> String {

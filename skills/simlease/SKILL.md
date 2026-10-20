@@ -1,11 +1,11 @@
 ---
 name: simlease
-description: Use when building, running, or testing an iOS app on a simulator — claims a leased simulator through simlease so parallel AI agents never collide, labels the simulator window with the task name, and releases it when done.
+description: Use when building, running, or testing an iOS app on a simulator or a physical iPhone/iPad — claims a leased simulator (or device) through simlease so parallel AI agents never collide or install over each other, labels the simulator window with the task name, and releases it when done.
 ---
 
 # SimLease — leased simulators for AI agents
 
-This machine uses [SimLease](https://github.com/alexissan/simlease) to coordinate simulators between parallel AI agents. Never pick a simulator UDID yourself.
+This machine uses [SimLease](https://github.com/alexissan/simlease) to coordinate simulators and physical devices between parallel AI agents. Never pick a simulator or device UDID yourself.
 
 ## Rules
 
@@ -27,11 +27,26 @@ This machine uses [SimLease](https://github.com/alexissan/simlease) to coordinat
    simlease release
    ```
 
-   This restores the simulator's original name and frees it for other agents.
+   This restores the simulator's original name and frees it — and any physical device this directory holds — for other agents.
 
 5. **Never touch 🔒 simulators you didn't claim.** A device whose name starts with 🔒 is leased by another agent or session. If no device is free, `simlease claim` creates a fresh one — you never need to take someone else's.
 
 6. **Check the board when confused:** `simlease status` shows every lease (task, device, agent, time left) and the unleased simulators still free — `simlease status --available` lists just the free pool. `simlease focus` brings your simulator's window to the front for the human.
+
+## Physical devices
+
+Installing on a real iPhone or iPad needs a lease too — otherwise parallel worktrees install over each other and the human can't tell which branch is on the phone.
+
+```bash
+DEVICE_ID=$(simlease claim --physical --label "<short task name>")
+xcodebuild -scheme MyApp -destination "id=$DEVICE_ID" build
+xcrun devicectl device install app --device "$DEVICE_ID" path/to/MyApp.app
+```
+
+- With no `--device`, it takes a free iPhone that's reachable right now (iPads after iPhones). Pass `--device "<name or UDID>"` when the human names one.
+- A device can't be shared or cloned. If another task holds it, the claim fails and names the holder. Don't take it anyway: tell the human who holds it, or queue with `--wait 15m` when the wait is reasonable.
+- `simlease release --physical` hands just the device back while keeping your simulator. Release it as soon as you're done testing on device. The human is likely waiting for it.
+- Devices are never renamed, so `simlease status` (or the menubar) is how the human sees which task is on the phone.
 
 ## Build integration
 

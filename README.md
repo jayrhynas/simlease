@@ -15,6 +15,7 @@ SimLease fixes both:
 
 - 🔒 **Leases** — an agent claims a simulator and owns it until it releases it (or the lease expires). Other agents automatically get a different device.
 - 🏷️ **Names** — the claimed simulator is renamed, so the window title literally reads `🔒 checkout-redesign · iPhone 17 Pro`. You always know which window is which task.
+- 📱 **Physical devices** — `simlease claim --physical` locks your iPhone or iPad to one task at a time, so two worktrees never install over each other and you know whose build is on the phone.
 - 📋 **A menubar board** — SimLease.app shows every lease (task, device, agent, time left) plus the free simulators still up for grabs. Click a row to bring that simulator's window to the front.
 
 <p align="center">
@@ -62,6 +63,31 @@ SIMULATOR_ID=$(simlease claim --label "$(git branch --show-current)")
 xcodebuild -destination "id=$SIMULATOR_ID" ...
 ```
 
+## Physical devices
+
+Two worktrees building to the same phone interleave their installs, and you end up not knowing which branch you're looking at. A physical lease makes the phone exclusive to one directory at a time:
+
+```bash
+$ simlease claim --physical --label checkout-redesign
+📱 Assigned Jayson's iPhone (iPhone 17 Pro) for "checkout-redesign"
+00008150-000874D10A20401C
+
+# meanwhile, in another worktree
+$ simlease claim --physical --label search-v2
+Error: simlease: device busy — Jayson's iPhone is leased to "checkout-redesign" (claude-code, /Users/you/dev/my-app, 118m left)
+
+$ simlease claim --physical --label search-v2 --wait 15m     # queue for it instead
+⏳ Jayson's iPhone is leased to "checkout-redesign" (…) — waiting up to 15m
+```
+
+The UDID printed is the hardware UDID, which works with both `xcodebuild -destination "id=…"` and `xcrun devicectl device install app --device …`.
+
+- Devices come from `devicectl` (Xcode 15+). An open claim takes a free device that is reachable right now (connected, cabled, or seen on the local network), iPhones first. `--device "<name or UDID>"` picks one, even an unreachable one.
+- A device can't be cloned, so a busy device fails the claim (exit 1) and names the holder. `--wait` polls until it frees up.
+- Devices aren't renamed. `simlease status` and the menubar show which task holds each one.
+- Leases end by `release`, TTL, or the worktree being deleted. Unplugging the phone doesn't end one.
+- A directory can hold a simulator and a device at the same time. `simlease release` frees both; `--physical` / `--simulator` frees one.
+
 ## Using it with AI agents
 
 **Claude Code:** this repo ships a ready-made skill. Copy it and every session picks it up automatically:
@@ -96,6 +122,7 @@ SimLease.app is a tiny menubar-only app that watches the lease registry:
 - 🟢 booted / ⚪️ shut down, task label, device, agent, expired flag
 - Click a leased row → **Focus window**, **Release lease**, or **Copy UDID**
 - An **Available** section lists the free simulators left in the pool (marking the one the next claim takes) → **Boot**, **Focus window**, **Shut down**, or **Copy UDID**. Past five free devices it collapses into a submenu.
+- A **Devices** section shows which task holds each physical device (📱 reachable, 💤 not) → **Release lease** or **Copy UDID**, and the paired devices nobody holds
 - Reaps expired leases automatically every minute while running — device names are restored without anyone touching the CLI
 - **Run GC** to clean up immediately instead of waiting for the next sweep
 
@@ -104,15 +131,16 @@ SimLease.app is a tiny menubar-only app that watches the lease registry:
 | Command | Behavior |
 |---|---|
 | `simlease claim` | Claim/reuse a simulator for this directory. `--label` (default: git branch), `--agent`, `--device "iPhone 17 Pro"`, `--ttl 2h`, `--no-rename`, `--no-boot`, `--json`. Prints the UDID on stdout. |
-| `simlease release` | Free this directory's sim (or `--udid` / `--label`). Restores the original device name; deletes sims SimLease created. |
-| `simlease renew` | Extend the lease (default `--ttl 2h`). Call it from build scripts as a heartbeat. |
-| `simlease status` | Show the leases (task, device, state, agent, time left) and the free simulators left in the pool, in the order a claim would take them. `--leased` / `--available` to show one section, `--json` for machines. |
+| `simlease claim --physical` | Claim/reuse a physical iPhone or iPad for this directory. `--device "<name or UDID>"`, `--wait 15m` to queue for a busy device, plus `--label`, `--agent`, `--ttl`, `--json`. Prints the hardware UDID on stdout. |
+| `simlease release` | Free this directory's sim and device (or `--udid` / `--label`; `--physical` or `--simulator` for one). Restores the original simulator name; deletes sims SimLease created. |
+| `simlease renew` | Extend this directory's leases (default `--ttl 2h`). Call it from build scripts as a heartbeat. |
+| `simlease status` | Show the leases (task, device, state, agent, time left), the free simulators in the order a claim would take them, and the leased and free physical devices. `--leased` / `--available` to show one section, `--json` for machines. |
 | `simlease gc` | Reap expired leases and leases whose working directory is gone. |
 | `simlease focus <label\|udid>` | Bring that simulator's window to the front (omit the argument for this directory's sim). |
 
 ## How it works
 
-- The registry is a single JSON file at `~/.simlease/registry.json` — the CLI and the app share it, and you can read it yourself.
+- The registry is a single JSON file at `~/.simlease/registry.json` — the CLI and the app share it, and you can read it yourself. Set `SIMLEASE_HOME` to point the CLI at a scratch registry directory.
 - Claims are serialized through an atomic `mkdir` lock (`~/.simlease/lock`) with stale-lock stealing, so simultaneous claims from parallel agents always get distinct devices.
 - Allocation is sticky: the same directory re-claims the same warm device (your app stays installed). Otherwise it takes a free device, preferring the newest iPhone Pros; if everything is taken it creates a fresh simulator on the latest iOS runtime.
 - Every lease has a TTL (default 2h). A crashed agent's lease expires and the device returns to the pool — GC restores its name automatically.
