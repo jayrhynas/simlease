@@ -54,4 +54,11 @@ final class RegistryTests: XCTestCase {
         try #"{"schema": 99, "leases": {}}"#.write(to: url, atomically: true, encoding: .utf8)
         XCTAssertThrowsError(try RegistryStore.load(at: url))
     }
+
+    func testSchemaOneFileWithoutDevicesLoads() throws {
+        let url = dir.appendingPathComponent("registry.json")
+        try #"{"schema": 1, "leases": {}}"#.write(to: url, atomically: true, encoding: .utf8)
+        let reg = try RegistryStore.load(at: url)
+        XCTAssertTrue(reg.devices.isEmpty)
+    }
 }
