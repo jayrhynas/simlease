@@ -68,6 +68,14 @@ public struct DeviceClaimResult {
     public let reused: Bool
     /// False when the device was claimed by name while it is unplugged or off the network.
     public let reachable: Bool
+
+    public init(udid: String, name: String, model: String, reused: Bool, reachable: Bool) {
+        self.udid = udid
+        self.name = name
+        self.model = model
+        self.reused = reused
+        self.reachable = reachable
+    }
 }
 
 public struct ClaimResult {
@@ -110,6 +118,12 @@ public struct LeasedPhysicalDevice {
     public let lease: Lease
     /// Nil when the device is no longer paired with this Mac.
     public let device: PhysicalDevice?
+
+    public init(udid: String, lease: Lease, device: PhysicalDevice?) {
+        self.udid = udid
+        self.lease = lease
+        self.device = device
+    }
 }
 
 /// Everything simlease knows about: the leased devices and the free ones
@@ -121,6 +135,15 @@ public struct Inventory {
     public let leasedPhysical: [LeasedPhysicalDevice]
     /// Unleased paired devices, reachable ones first in the order `claim --physical` takes them.
     public let freePhysical: [PhysicalDevice]
+
+    public init(schema: Int, leased: [LeasedDevice], free: [Device],
+                leasedPhysical: [LeasedPhysicalDevice], freePhysical: [PhysicalDevice]) {
+        self.schema = schema
+        self.leased = leased
+        self.free = free
+        self.leasedPhysical = leasedPhysical
+        self.freePhysical = freePhysical
+    }
 }
 
 public struct Allocator {
@@ -176,7 +199,7 @@ public struct Allocator {
     }
 
     /// Reachable before unreachable, iPhones before iPads, then by name.
-    static func physicalClaimOrder(_ devices: [PhysicalDevice]) -> [PhysicalDevice] {
+    public static func physicalClaimOrder(_ devices: [PhysicalDevice]) -> [PhysicalDevice] {
         devices.sorted {
             if $0.reachable != $1.reachable { return $0.reachable }
             let leftPhone = $0.family == "iPhone", rightPhone = $1.family == "iPhone"

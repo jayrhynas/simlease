@@ -49,9 +49,22 @@ func runtimeLabel(_ runtime: String) -> String {
 }
 
 func remaining(_ lease: Lease, now: Date = Date()) -> String {
-    let seconds = Int(lease.expiresAt.timeIntervalSince(now))
+    remainingUntil(lease.expiresAt, now: now)
+}
+
+func remainingUntil(_ expiresAt: Date, now: Date = Date()) -> String {
+    let seconds = Int(expiresAt.timeIntervalSince(now))
     if seconds <= 0 { return "expired" }
     return seconds >= 3600 ? "\(seconds / 3600)h \(seconds % 3600 / 60)m left" : "\(seconds / 60)m left"
+}
+
+/// Prints a value as JSON on stdout, matching the registry's snake_case + ISO-8601 so the
+/// forwarding client decodes it the same way it decodes the registry.
+func emitJSON<T: Encodable>(_ value: T) {
+    if let data = try? RegistryStore.encoder.encode(value),
+       let string = String(data: data, encoding: .utf8) {
+        print(string)
+    }
 }
 
 @main
@@ -59,8 +72,38 @@ struct Simlease: ParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "simlease",
         abstract: "Lease iOS simulators and physical devices to AI agents — locks, task names and TTLs.",
-        subcommands: [Claim.self, Release.self, Renew.self, Status.self, GC.self, FocusCommand.self],
+        subcommands: [Claim.self, Release.self, Renew.self, Status.self, GC.self, FocusCommand.self, ConfigCommand.self],
         defaultSubcommand: Claim.self)
+}
+
+struct ConfigCommand: ParsableCommand {
+    static let configuration = CommandConfiguration(
+        commandName: "config",
+        abstract: "Show or set cross-machine settings (the physical-device-lease authority).")
+
+    @Option(help: "Set the Mac that arbitrates physical device leases (an ssh host like 'jayson-mini'); \"\" clears it.")
+    var authority: String?
+
+    @Option(help: "How to invoke simlease on the authority if it isn't on the default PATH there.")
+    var remoteCommand: String?
+
+    func run() throws {
+        var config = Config.load()
+        if authority != nil || remoteCommand != nil {
+            if let authority { config.authorityHost = authority.isEmpty ? nil : authority }
+            if let remoteCommand, !remoteCommand.isEmpty { config.remoteCommand = remoteCommand }
+            try config.save()
+        }
+        let me = Config.localHost()
+        print("this Mac:   \(me)")
+        if let host = config.authorityHost, !host.isEmpty {
+            let role = config.isAuthority(me: me) ? "  ← this Mac is the authority" : "  (forwarding physical claims here)"
+            print("authority:  \(host)\(role)")
+            print("remote cmd: \(config.remoteCommand)")
+        } else {
+            print("authority:  none — physical leases stay local to this Mac")
+        }
+    }
 }
 
 struct Claim: ParsableCommand {
@@ -94,6 +137,14 @@ struct Claim: ParsableCommand {
     @Flag(help: "Do not boot the simulator after claiming.")
     var noBoot = false
 
+    @Flag(help: "With --physical: lease on this Mac's own registry, ignoring the configured authority.")
+    var forceLocal = false
+
+    // Set by the authority when it serves a claim forwarded from another Mac.
+    @Option(help: .hidden) var originHost: String?
+    @Option(help: .hidden) var originWorkdir: String?
+    @Flag(help: .hidden) var devicesStdin = false
+
     func validate() throws {
         if !physical, wait != nil { throw ValidationError("--wait only applies to --physical claims") }
         if physical, noRename { throw ValidationError("--no-rename doesn't apply to --physical — devices are never renamed") }
@@ -119,39 +170,70 @@ struct Claim: ParsableCommand {
 
 extension Claim {
     func claimPhysical() throws {
+        let config = Config.load()
+        let me = Config.localHost()
+        // `--origin-host` means the authority is serving a claim forwarded from that Mac.
+        let servingRemote = originHost != nil
+        // We touch the local registry when we're the authority, when forced, or when
+        // serving a forwarded claim. Otherwise the claim is forwarded to the authority.
+        let actLocally = servingRemote || forceLocal || config.isAuthority(me: me)
+
         let request = DeviceClaimRequest(
             label: label ?? defaultLabel(), agent: agent ?? defaultAgent(),
-            workdir: currentWorkdir(), device: device, ttl: try parseTTL(ttl))
-        let deadline = Date().addingTimeInterval(try wait.map(parseTTL) ?? 0)
+            workdir: originWorkdir ?? currentWorkdir(), device: device,
+            ttl: try parseTTL(ttl), host: servingRemote ? originHost : nil)
+
+        func attempt() throws -> DeviceClaimResult {
+            if actLocally {
+                let devices = devicesStdin ? Claim.readDevicesFromStdin() : nil
+                return try Allocator(localHost: me).claimDevice(request, devices: devices)
+            }
+            // Client: discover our own reachable devices, let the authority arbitrate them.
+            let discovered = Devicectl().devices()
+            return try RemoteAuthority(config: config, me: me).claimDevice(request, devices: discovered)
+        }
+
+        // The client waits for a busy device; the authority serving a claim answers once.
+        let waitSeconds = servingRemote ? 0 : (try wait.map(parseTTL) ?? 0)
+        let deadline = Date().addingTimeInterval(waitSeconds)
         var announced = false
         let result: DeviceClaimResult
-        while true {
-            do {
-                result = try Allocator().claimDevice(request)
-                break
-            } catch AllocatorError.physicalDeviceBusy(let detail) where Date() < deadline {
-                if !announced {
-                    stderrPrint("⏳ \(detail) — waiting up to \(wait ?? "")")
-                    announced = true
+        do {
+            while true {
+                do { result = try attempt(); break }
+                catch AllocatorError.physicalDeviceBusy(let detail) where Date() < deadline {
+                    if !announced {
+                        stderrPrint("⏳ \(detail) — waiting up to \(wait ?? "")")
+                        announced = true
+                    }
+                    Thread.sleep(forTimeInterval: 5)
                 }
-                Thread.sleep(forTimeInterval: 5)
             }
+        } catch let error as AllocatorError where json {
+            // Forwarded claims always pass --json: hand the authority's verdict back as
+            // JSON (busy is retryable on the client) instead of a human message.
+            emitJSON(RemoteClaimResponse(error: error.jsonKind, detail: error.description))
+            throw ExitCode(1)
+        }
+
+        if json {
+            emitJSON(RemoteClaimResponse(
+                udid: result.udid, device: result.name, model: result.model,
+                reused: result.reused, reachable: result.reachable, host: request.host ?? me))
+            return
         }
         let verb = result.reused ? "Reusing" : "Assigned"
-        stderrPrint("📱 \(verb) \(result.name) (\(result.model)) for \"\(request.label)\"")
+        let via = actLocally ? "" : " via \(config.authorityHost ?? "authority")"
+        stderrPrint("📱 \(verb) \(result.name) (\(result.model)) for \"\(request.label)\"\(via)")
         if !result.reachable {
             stderrPrint("simlease: \(result.name) isn't reachable right now — connect or unlock it before installing")
         }
-        if json {
-            let payload: [String: Any] = [
-                "udid": result.udid, "device": result.name, "model": result.model,
-                "label": request.label, "reused": result.reused, "reachable": result.reachable,
-            ]
-            let data = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
-            print(String(data: data, encoding: .utf8) ?? "{}")
-        } else {
-            print(result.udid)
-        }
+        print(result.udid)
+    }
+
+    static func readDevicesFromStdin() -> [PhysicalDevice] {
+        let data = FileHandle.standardInput.readDataToEndOfFile()
+        return (try? JSONDecoder().decode([PhysicalDevice].self, from: data)) ?? []
     }
 }
 
@@ -171,20 +253,57 @@ struct Release: ParsableCommand {
     @Flag(help: "Release only the simulator lease.")
     var simulator = false
 
+    @Flag(help: "Release the physical lease on this Mac's own registry, not the authority's.")
+    var forceLocal = false
+
+    // Set by the authority when it serves a release forwarded from another Mac.
+    @Option(help: .hidden) var originHost: String?
+    @Option(help: .hidden) var originWorkdir: String?
+    @Flag(help: .hidden) var json = false
+
     func validate() throws {
         if physical && simulator { throw ValidationError("--physical and --simulator are mutually exclusive") }
     }
 
     func run() throws {
-        let workdir = (udid == nil && label == nil) ? currentWorkdir() : nil
-        let allocator = Allocator()
-        var released = false
-        if !physical, let lease = try allocator.release(workdir: workdir, udid: udid, label: label) {
-            stderrPrint("🧹 Released \(lease.originalName) (\"\(lease.label)\")")
-            released = true
+        let config = Config.load()
+        let me = Config.localHost()
+        let servingRemote = originHost != nil
+        let actLocally = servingRemote || forceLocal || config.isAuthority(me: me)
+        let allocator = Allocator(localHost: me)
+        let byDirectory = (udid == nil && label == nil)
+        let workdir = byDirectory ? (originWorkdir ?? currentWorkdir()) : nil
+
+        // Simulators live on this Mac; the authority never releases them on another's behalf.
+        var simLease: Lease?
+        if !physical, !servingRemote {
+            simLease = try allocator.release(workdir: workdir, udid: udid, label: label)
         }
-        if !simulator, let lease = try allocator.releaseDevice(workdir: workdir, udid: udid, label: label) {
-            stderrPrint("🧹 Released 📱 \(lease.originalName) (\"\(lease.label)\")")
+
+        // The physical lease lives on the authority unless we are it (or forced/serving).
+        var deviceLease: Lease?
+        var remote: RemoteReleaseResponse?
+        if !simulator {
+            if actLocally {
+                deviceLease = try allocator.releaseDevice(
+                    host: servingRemote ? originHost : me, workdir: workdir, udid: udid, label: label)
+            } else {
+                remote = try RemoteAuthority(config: config, me: me)
+                    .releaseDevice(workdir: workdir, udid: udid, label: label)
+            }
+        }
+
+        if json {   // the authority answering a forwarded release
+            emitJSON(RemoteReleaseResponse(released: deviceLease != nil,
+                                           device: deviceLease?.originalName, label: deviceLease?.label))
+            return
+        }
+
+        var released = false
+        if let simLease { stderrPrint("🧹 Released \(simLease.originalName) (\"\(simLease.label)\")"); released = true }
+        if let deviceLease { stderrPrint("🧹 Released 📱 \(deviceLease.originalName) (\"\(deviceLease.label)\")"); released = true }
+        if let remote, remote.released {
+            stderrPrint("🧹 Released 📱 \(remote.device ?? "device") (\"\(remote.label ?? "")\") on \(config.authorityHost ?? "authority")")
             released = true
         }
         if !released { stderrPrint("simlease: nothing to release") }
@@ -198,15 +317,46 @@ struct Renew: ParsableCommand {
     @Option(help: "New lease duration: 7200, 90m or 2h (default 2h).")
     var ttl: String = "2h"
 
+    @Flag(help: "Renew the physical lease on this Mac's own registry, not the authority's.")
+    var forceLocal = false
+
+    // Set by the authority when it serves a renew forwarded from another Mac.
+    @Option(help: .hidden) var originHost: String?
+    @Option(help: .hidden) var originWorkdir: String?
+    @Flag(help: .hidden) var json = false
+
     func run() throws {
-        let allocator = Allocator()
-        let workdir = currentWorkdir()
+        let config = Config.load()
+        let me = Config.localHost()
+        let servingRemote = originHost != nil
+        let actLocally = servingRemote || forceLocal || config.isAuthority(me: me)
+        let allocator = Allocator(localHost: me)
+        let workdir = originWorkdir ?? currentWorkdir()
         let duration = try parseTTL(ttl)
-        let simulator = try allocator.renew(workdir: workdir, ttl: duration)
-        let device = try allocator.renewDevice(workdir: workdir, ttl: duration)
+
+        let simulator = servingRemote ? nil : try allocator.renew(workdir: workdir, ttl: duration)
+
+        var device: Lease?
+        var remote: RemoteRenewResponse?
+        if actLocally {
+            device = try allocator.renewDevice(host: servingRemote ? originHost : me, workdir: workdir, ttl: duration)
+        } else {
+            remote = try RemoteAuthority(config: config, me: me).renewDevice(workdir: workdir, ttl: duration)
+        }
+
+        if json {   // the authority answering a forwarded renew
+            emitJSON(RemoteRenewResponse(renewed: device != nil,
+                                         device: device?.originalName, expiresAt: device?.expiresAt))
+            return
+        }
+
         if let simulator { stderrPrint("🔒 Renewed \"\(simulator.label)\" — \(remaining(simulator))") }
         if let device { stderrPrint("📱 Renewed \(device.originalName) — \(remaining(device))") }
-        if simulator == nil && device == nil {
+        if let remote, remote.renewed {
+            let left = remote.expiresAt.map { " — \(remainingUntil($0))" } ?? ""
+            stderrPrint("📱 Renewed \(remote.device ?? "device") on \(config.authorityHost ?? "authority")\(left)")
+        }
+        if simulator == nil, device == nil, !(remote?.renewed ?? false) {
             stderrPrint("simlease: no lease for this directory — run 'simlease claim'")
             throw ExitCode(1)
         }
@@ -226,6 +376,9 @@ struct Status: ParsableCommand {
     @Flag(name: .customLong("available"), help: "Show only unleased, available simulators.")
     var availableOnly = false
 
+    @Flag(help: "Show only this Mac's own registry, not the authority's device leases.")
+    var forceLocal = false
+
     var showsLeased: Bool { !availableOnly }
     var showsAvailable: Bool { !leasedOnly }
 
@@ -236,7 +389,22 @@ struct Status: ParsableCommand {
     }
 
     func run() throws {
-        let inventory = try Allocator().inventory()
+        let config = Config.load()
+        let me = Config.localHost()
+        var inventory = try Allocator(localHost: me).inventory()
+        // On a client, physical leases live on the authority. Pull them in and recompute
+        // the free pool against this Mac's reachable devices, so status tells the truth
+        // about which Mac holds the phone.
+        if !forceLocal, !config.isAuthority(me: me) {
+            do {
+                let leases = try RemoteAuthority(config: config, me: me).deviceLeases()
+                inventory = Status.mergingRemoteDevices(into: inventory, leases: leases, devicectl: Devicectl())
+            } catch {
+                if !json {
+                    stderrPrint("simlease: couldn't reach authority \(config.authorityHost ?? "") — showing local device leases only")
+                }
+            }
+        }
         if json {
             print(try StatusJSON(inventory, leased: showsLeased, available: showsAvailable).encoded())
             return
@@ -266,18 +434,37 @@ struct Status: ParsableCommand {
                 }
             }
         }
-        printPhysical(inventory)
+        printPhysical(inventory, localHost: me)
+    }
+
+    /// Builds the physical sections from the authority's leases (keyed by hardware UDID)
+    /// and this Mac's reachable devices, so a client sees every Mac's holds and a free
+    /// pool it could actually install on.
+    static func mergingRemoteDevices(into inventory: Inventory, leases: [String: Lease],
+                                     devicectl: Devicectl) -> Inventory {
+        let paired = devicectl.devices()
+        let leased = leases
+            .sorted { $0.value.claimedAt < $1.value.claimedAt }
+            .map { entry in LeasedPhysicalDevice(udid: entry.key, lease: entry.value,
+                                                 device: paired.first { $0.udid == entry.key }) }
+        let leasedUDIDs = Set(leases.keys)
+        let free = Allocator.physicalClaimOrder(paired.filter { !leasedUDIDs.contains($0.udid) })
+        return Inventory(schema: inventory.schema, leased: inventory.leased, free: inventory.free,
+                         leasedPhysical: leased, freePhysical: free)
     }
 
     /// Only shown on Macs that have physical devices paired or leased.
-    func printPhysical(_ inventory: Inventory) {
+    func printPhysical(_ inventory: Inventory, localHost: String) {
         guard !inventory.leasedPhysical.isEmpty || !inventory.freePhysical.isEmpty else { return }
         if showsLeased {
             print("")
             print("devices leased (\(inventory.leasedPhysical.count))")
             for row in inventory.leasedPhysical {
                 let state = row.device.map { $0.reachable ? "connected" : "unreachable" } ?? "unpaired"
-                print("  \(row.lease.label)  —  📱 \(row.lease.originalName) [\(state)]  \(row.lease.agent)  \(remaining(row.lease))")
+                // Name the Mac that holds it when it isn't this one.
+                let onMac = (row.lease.host.map { $0.caseInsensitiveCompare(localHost) != .orderedSame } ?? false)
+                    ? "  @\(row.lease.host!)" : ""
+                print("  \(row.lease.label)  —  📱 \(row.lease.originalName) [\(state)]  \(row.lease.agent)  \(remaining(row.lease))\(onMac)")
                 print("      \(row.udid)  \(row.lease.workdir)")
             }
         }

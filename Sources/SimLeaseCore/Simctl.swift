@@ -14,12 +14,30 @@ public struct ProcessResult {
 
 public protocol ProcessRunner {
     func run(_ arguments: [String]) throws -> ProcessResult
+    /// Runs the command feeding `stdin` to it. A protocol requirement (not just an
+    /// extension) so a call through `ProcessRunner` dispatches to ShellRunner's real
+    /// implementation; the default lets existing runners and test fakes skip it.
+    func run(_ arguments: [String], stdin: Data?) throws -> ProcessResult
+}
+
+public extension ProcessRunner {
+    func run(_ arguments: [String], stdin: Data?) throws -> ProcessResult {
+        try run(arguments)
+    }
 }
 
 public struct ShellRunner: ProcessRunner {
     public init() {}
 
     public func run(_ arguments: [String]) throws -> ProcessResult {
+        try run(arguments, stdin: nil)
+    }
+
+    /// Runs a command, optionally feeding `stdin` to it. Used to pipe the candidate
+    /// device list to `ssh <authority> simlease …` without quoting it onto the command
+    /// line. `stdin` is written and closed before stdout is drained, so keep it small
+    /// (a device list is a few hundred bytes).
+    public func run(_ arguments: [String], stdin: Data?) throws -> ProcessResult {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
         process.arguments = arguments
@@ -27,7 +45,13 @@ public struct ShellRunner: ProcessRunner {
         let err = Pipe()
         process.standardOutput = out
         process.standardError = err
+        let input = stdin.map { _ in Pipe() }
+        if let input { process.standardInput = input }
         try process.run()
+        if let input, let stdin {
+            input.fileHandleForWriting.write(stdin)
+            try? input.fileHandleForWriting.close()
+        }
         let stdout = String(data: out.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
         let stderr = String(data: err.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
         process.waitUntilExit()
