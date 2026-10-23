@@ -1,7 +1,9 @@
 import Foundation
 
 /// A paired iPhone or iPad, as `devicectl` reports it.
-public struct PhysicalDevice: Equatable {
+/// Codable so a client can ship its reachable devices to the authority, which runs
+/// the same selection against the client's view rather than its own paired devices.
+public struct PhysicalDevice: Equatable, Codable {
     /// Hardware UDID — what `xcodebuild -destination id=` and `devicectl --device` take.
     public let udid: String
     public let name: String

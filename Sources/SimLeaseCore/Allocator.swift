@@ -46,14 +46,18 @@ public struct DeviceClaimRequest {
     /// Device name ("Jayson's iPhone") or hardware UDID; nil takes any reachable free device.
     public var device: String?
     public var ttl: TimeInterval
+    /// The Mac this claim is for. Nil means the local Mac; the authority sets it to the
+    /// requesting Mac's host name when serving a forwarded claim. Recorded on the lease.
+    public var host: String?
 
     public init(label: String, agent: String, workdir: String,
-                device: String? = nil, ttl: TimeInterval = 7200) {
+                device: String? = nil, ttl: TimeInterval = 7200, host: String? = nil) {
         self.label = label
         self.agent = agent
         self.workdir = workdir
         self.device = device
         self.ttl = ttl
+        self.host = host
     }
 }
 
@@ -128,16 +132,37 @@ public struct Allocator {
     let paths: SimLeasePaths
     let preferred: [String]
     let now: () -> Date
+    /// This Mac's host name. Device leases are stamped with their owner's host so the
+    /// authority can tell its own leases (whose workdir it can see) from remote ones.
+    let localHost: String
 
     public init(simctl: Simctl = Simctl(), devicectl: Devicectl = Devicectl(),
                 paths: SimLeasePaths = .default(),
                 preferred: [String] = Allocator.defaultPreferred,
+                localHost: String = Config.localHost(),
                 now: @escaping () -> Date = { Date() }) {
         self.simctl = simctl
         self.devicectl = devicectl
         self.paths = paths
         self.preferred = preferred
+        self.localHost = localHost
         self.now = now
+    }
+
+    /// Two host names refer to the same Mac. A nil (or empty) host means this Mac — the
+    /// single-Mac case and every simulator lease — so nil matches `localHost`.
+    func sameHost(_ a: String?, _ b: String?) -> Bool {
+        let left = (a?.isEmpty == false) ? a! : localHost
+        let right = (b?.isEmpty == false) ? b! : localHost
+        return left.caseInsensitiveCompare(right) == .orderedSame
+    }
+
+    /// A lease this Mac owns — the only kind whose workdir this Mac can check for reaping.
+    func isLocal(_ host: String?) -> Bool { sameHost(host, nil) }
+
+    /// A lease owned by the given (host, workdir). Used to find a directory's own lease.
+    func owns(_ lease: Lease, host: String?, workdir: String) -> Bool {
+        sameHost(lease.host, host) && lease.workdir == workdir
     }
 
     public static func lockedName(label: String, original: String) -> String {
@@ -209,14 +234,19 @@ public struct Allocator {
     }
 
     func isDead(_ lease: Lease) -> Bool {
+        if lease.expiresAt < now() { return true }
+        // Only the owning Mac can see whether the workdir still exists; the authority
+        // keeps a remote lease until its TTL (or the owner releases it) instead.
+        guard isLocal(lease.host) else { return false }
         let pastGrace = now().timeIntervalSince(lease.claimedAt) > Allocator.gcGrace
-        return lease.expiresAt < now()
-            || (pastGrace && !FileManager.default.fileExists(atPath: lease.workdir))
+        return pastGrace && !FileManager.default.fileExists(atPath: lease.workdir)
     }
 
-    static func holder(_ lease: Lease, name: String, now: Date) -> String {
-        let minutes = max(0, Int(lease.expiresAt.timeIntervalSince(now)) / 60)
-        return "\(name) is leased to \"\(lease.label)\" (\(lease.agent), \(lease.workdir), \(minutes)m left)"
+    func holder(_ lease: Lease, name: String) -> String {
+        let minutes = max(0, Int(lease.expiresAt.timeIntervalSince(now())) / 60)
+        // Name the owning Mac when the lease belongs to another one.
+        let location = isLocal(lease.host) ? lease.workdir : "\(lease.host ?? "?"):\(lease.workdir)"
+        return "\(name) is leased to \"\(lease.label)\" (\(lease.agent), \(location), \(minutes)m left)"
     }
 
     public func claim(_ request: ClaimRequest) throws -> ClaimResult {
@@ -280,17 +310,22 @@ public struct Allocator {
         }
     }
 
-    public func claimDevice(_ request: DeviceClaimRequest) throws -> DeviceClaimResult {
+    /// Claims a physical device. `devices` lets the authority arbitrate against the
+    /// requesting Mac's reachable devices (shipped from there) instead of its own paired
+    /// set; nil uses this Mac's `devicectl`. Arbitration — the lock and the registry —
+    /// always happens here, on whichever Mac holds the registry.
+    public func claimDevice(_ request: DeviceClaimRequest,
+                            devices: [PhysicalDevice]? = nil) throws -> DeviceClaimResult {
         try withLock {
             var registry = try RegistryStore.load(at: paths.registry)
             _ = reap(&registry, present: try simctl.devices(availableOnly: false))
-            let paired = devicectl.devices()
+            let paired = devices ?? devicectl.devices()
             let matches: (PhysicalDevice) -> Bool = { device in
                 guard let wanted = request.device else { return true }
                 return device.name == wanted || device.udid.caseInsensitiveCompare(wanted) == .orderedSame
             }
 
-            if let (udid, lease) = registry.devices.first(where: { $0.value.workdir == request.workdir }) {
+            if let (udid, lease) = registry.devices.first(where: { owns($0.value, host: request.host, workdir: request.workdir) }) {
                 let device = paired.first { $0.udid == udid }
                 if let wanted = request.device, let device, !matches(device) {
                     throw AllocatorError.alreadyHoldsPhysicalDevice(
@@ -316,7 +351,7 @@ public struct Allocator {
             guard let device = chosen else {
                 let busy = candidates.compactMap { device in
                     registry.devices[device.udid].map {
-                        Allocator.holder($0, name: device.name, now: now())
+                        holder($0, name: device.name)
                     }
                 }
                 if !busy.isEmpty, request.device != nil || candidates.contains(where: \.reachable) {
@@ -336,21 +371,25 @@ public struct Allocator {
             registry.devices[device.udid] = Lease(
                 label: request.label, agent: request.agent, workdir: request.workdir,
                 originalName: device.name, renamed: false, created: false,
-                claimedAt: now(), expiresAt: now().addingTimeInterval(request.ttl))
+                claimedAt: now(), expiresAt: now().addingTimeInterval(request.ttl),
+                host: request.host ?? localHost)
             try RegistryStore.save(registry, to: paths.registry)
             return DeviceClaimResult(udid: device.udid, name: device.name, model: device.model,
                                      reused: false, reachable: device.reachable)
         }
     }
 
-    /// Releases a physical device lease by directory, hardware UDID or label.
-    public func releaseDevice(workdir: String?, udid: String?, label: String?) throws -> Lease? {
+    /// Releases a physical device lease by directory, hardware UDID or label. A non-nil
+    /// `host` scopes the match to that Mac's leases, so one Mac can't release another's
+    /// (two Macs can share a workdir path); nil matches any, for the authority's own UI.
+    public func releaseDevice(host: String? = nil, workdir: String?, udid: String?, label: String?) throws -> Lease? {
         try withLock {
             var registry = try RegistryStore.load(at: paths.registry)
             let entry = registry.devices.first { entryUDID, lease in
-                if let udid { return entryUDID.caseInsensitiveCompare(udid) == .orderedSame }
-                if let label { return lease.label == label }
-                return lease.workdir == workdir
+                let hostOK = host == nil || sameHost(lease.host, host)
+                if let udid { return hostOK && entryUDID.caseInsensitiveCompare(udid) == .orderedSame }
+                if let label { return hostOK && lease.label == label }
+                return hostOK && lease.workdir == workdir
             }
             guard let (foundUDID, lease) = entry else { return nil }
             registry.devices.removeValue(forKey: foundUDID)
@@ -359,10 +398,12 @@ public struct Allocator {
         }
     }
 
-    public func renewDevice(workdir: String, ttl: TimeInterval) throws -> Lease? {
+    public func renewDevice(host: String? = nil, workdir: String, ttl: TimeInterval) throws -> Lease? {
         try withLock {
             var registry = try RegistryStore.load(at: paths.registry)
-            guard let (udid, lease) = registry.devices.first(where: { $0.value.workdir == workdir }) else {
+            guard let (udid, lease) = registry.devices.first(where: {
+                (host == nil || sameHost($0.value.host, host)) && $0.value.workdir == workdir
+            }) else {
                 return nil
             }
             var renewed = lease

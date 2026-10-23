@@ -9,9 +9,17 @@ public struct Lease: Codable, Equatable {
     public var created: Bool
     public var claimedAt: Date
     public var expiresAt: Date
+    /// The Mac that owns this lease — where `workdir` lives and the build installs.
+    /// Nil means the Mac holding this registry: every simulator lease, and device
+    /// leases claimed before cross-machine coordination. A device leased through an
+    /// authority on behalf of another Mac records that Mac's host name here, so the
+    /// authority can tell a remote lease from one of its own (it must not reap a
+    /// remote lease just because the workdir isn't on its own disk).
+    public var host: String?
 
     public init(label: String, agent: String, workdir: String, originalName: String,
-                renamed: Bool, created: Bool, claimedAt: Date, expiresAt: Date) {
+                renamed: Bool, created: Bool, claimedAt: Date, expiresAt: Date,
+                host: String? = nil) {
         self.label = label
         self.agent = agent
         self.workdir = workdir
@@ -20,6 +28,7 @@ public struct Lease: Codable, Equatable {
         self.created = created
         self.claimedAt = claimedAt
         self.expiresAt = expiresAt
+        self.host = host
     }
 }
 

@@ -31,6 +31,7 @@ final class AllocatorTests: XCTestCase {
             paths: SimLeasePaths(
                 registry: dir.appendingPathComponent("registry.json"),
                 lock: dir.appendingPathComponent("lock")),
+            localHost: "mini",
             now: { self.now })
     }
 

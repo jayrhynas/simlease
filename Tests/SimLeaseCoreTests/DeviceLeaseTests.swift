@@ -39,12 +39,13 @@ final class DeviceLeaseTests: XCTestCase {
                            ProcessResult(status: 0, stdout: json, stderr: ""))
     }
 
-    func makeAllocator() -> Allocator {
+    func makeAllocator(localHost: String = "mini") -> Allocator {
         Allocator(
             simctl: Simctl(runner: runner), devicectl: Devicectl(runner: runner),
             paths: SimLeasePaths(
                 registry: dir.appendingPathComponent("registry.json"),
                 lock: dir.appendingPathComponent("lock")),
+            localHost: localHost,
             now: { self.now })
     }
 
@@ -54,8 +55,8 @@ final class DeviceLeaseTests: XCTestCase {
         return path
     }
 
-    func req(_ label: String, workdir: String, device: String? = nil) -> DeviceClaimRequest {
-        DeviceClaimRequest(label: label, agent: "claude-code", workdir: workdir, device: device, ttl: 7200)
+    func req(_ label: String, workdir: String, device: String? = nil, host: String? = nil) -> DeviceClaimRequest {
+        DeviceClaimRequest(label: label, agent: "claude-code", workdir: workdir, device: device, ttl: 7200, host: host)
     }
 
     func loadRegistry() throws -> Registry {
@@ -196,5 +197,71 @@ final class DeviceLeaseTests: XCTestCase {
         _ = try makeAllocator().claimDevice(req("APP-1", workdir: wt("wt-a")))
         let text = try String(contentsOf: dir.appendingPathComponent("registry.json"))
         XCTAssertTrue(text.contains(#""schema" : 2"#))
+    }
+
+    // MARK: - Cross-machine arbitration (authority = "mini", a client = "m1")
+
+    /// A lease records its owning Mac, so the authority treats a claim from another Mac
+    /// as a distinct owner even when the workdir path is identical on both.
+    func testAuthorityDistinguishesMachinesByHostEvenWithSharedWorkdirPath() throws {
+        let alloc = makeAllocator(localHost: "mini")
+        let shared = wt("wt-1")
+        let m1 = try alloc.claimDevice(req("search", workdir: shared, host: "m1"))
+        XCTAssertEqual(m1.udid, "PHONE")
+        XCTAssertEqual(try loadRegistry().devices["PHONE"]?.host, "m1")
+        // The authority claiming the very same path is a different owner, so it does not
+        // reuse m1's phone — it takes the next free device and stamps its own host.
+        let mini = try alloc.claimDevice(req("track", workdir: shared))
+        XCTAssertEqual(mini.udid, "PAD")
+        XCTAssertEqual(try loadRegistry().devices["PAD"]?.host, "mini")
+    }
+
+    /// The one phone, contended by two Macs: the second claim is busy and the message
+    /// names the Mac that holds it.
+    func testOnePhoneContendedByTwoMachinesIsBusyAndNamesTheHost() throws {
+        stubPhysical([("PHONE", "Jay's iPhone", "iPhone", "connected")])
+        let alloc = makeAllocator(localHost: "mini")
+        _ = try alloc.claimDevice(req("search", workdir: wt("wt-1"), host: "m1"))
+        XCTAssertThrowsError(try alloc.claimDevice(req("track", workdir: wt("wt-2")))) {
+            guard case AllocatorError.physicalDeviceBusy(let detail) = $0 else { return XCTFail("\($0)") }
+            XCTAssertTrue(detail.contains("m1:"), "expected owning host in \(detail)")
+            XCTAssertTrue(detail.contains("\"search\""))
+        }
+    }
+
+    /// The authority can't see another Mac's disk, so a remote lease survives a missing
+    /// workdir and ends only at its TTL — unlike a local lease, which the grace check reaps.
+    func testRemoteLeaseIsReapedByTTLNotByMissingWorkdir() throws {
+        let alloc = makeAllocator(localHost: "mini")
+        _ = try alloc.claimDevice(req("search", workdir: "/does/not/exist/on/mini", host: "m1"))
+        now = now.addingTimeInterval(600)                 // past the 60s grace, before TTL
+        XCTAssertEqual(try alloc.gc(), [])                // kept: can't judge m1's workdir
+        XCTAssertEqual(try loadRegistry().devices["PHONE"]?.host, "m1")
+        now = now.addingTimeInterval(7200)                // past TTL
+        XCTAssertEqual(try alloc.gc(), ["PHONE"])
+    }
+
+    /// Releasing is scoped to the owning Mac, so one Mac can't drop another's lease by
+    /// presenting the same workdir path.
+    func testReleaseIsScopedToTheOwningMachine() throws {
+        let alloc = makeAllocator(localHost: "mini")
+        let shared = wt("wt-1")
+        _ = try alloc.claimDevice(req("search", workdir: shared, host: "m1"))
+        XCTAssertNil(try alloc.releaseDevice(host: "mini", workdir: shared, udid: nil, label: nil))
+        XCTAssertEqual(try loadRegistry().devices["PHONE"]?.host, "m1")
+        XCTAssertEqual(try alloc.releaseDevice(host: "m1", workdir: shared, udid: nil, label: nil)?.label, "search")
+        XCTAssertTrue(try loadRegistry().devices.isEmpty)
+    }
+
+    /// Discovery is the client's, arbitration is the authority's: the authority selects
+    /// from the device list the client ships, not its own `devicectl`.
+    func testClaimArbitratesAgainstTheClientShippedDeviceList() throws {
+        stubPhysical([])        // the authority's own devicectl sees nothing
+        let alloc = makeAllocator(localHost: "mini")
+        let shipped = [PhysicalDevice(udid: "REMOTE", name: "M1's iPhone", model: "iPhone 17 Pro",
+                                      family: "iPhone", osVersion: "27.2", reachable: true)]
+        let result = try alloc.claimDevice(req("search", workdir: "/m1/wt", host: "m1"), devices: shipped)
+        XCTAssertEqual(result.udid, "REMOTE")
+        XCTAssertEqual(try loadRegistry().devices["REMOTE"]?.host, "m1")
     }
 }
