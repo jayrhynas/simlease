@@ -88,6 +88,34 @@ The UDID printed is the hardware UDID, which works with both `xcodebuild -destin
 - Leases end by `release`, TTL, or the worktree being deleted. Unplugging the phone doesn't end one.
 - A directory can hold a simulator and a device at the same time. `simlease release` frees both; `--physical` / `--simulator` frees one.
 
+### Across two Macs
+
+A simulator lives on one Mac, but a physical iPhone can be paired to several at once over the network — so two Macs can lease and install on the same phone, and `--physical` alone (which only sees its own Mac's registry) can't stop them.
+
+Point every Mac at one **authority** — the Mac that owns the phone's leases (pick the always-on one):
+
+```bash
+simlease config --authority jayson-mini     # run on each Mac, naming the same host
+```
+
+Now `claim`/`release`/`renew --physical` on any other Mac are forwarded to the authority over ssh, so a single registry and lock serialize every Mac's installs. Each Mac still discovers and installs on the phone itself; only the lease is arbitrated centrally, and `simlease status` shows which Mac holds it:
+
+```bash
+# on jayson-m1
+$ simlease claim --physical --label search-v2
+📱 Assigned Jayson's iPhone (iPhone 17 Pro) for "search-v2" via jayson-mini
+
+$ simlease status
+devices leased (1)
+  search-v2  —  📱 Jayson's iPhone [connected]  claude-code  1h 58m left  @jayson-m1
+      00008150-000874D10A20401C  /Users/you/dev/search
+```
+
+- The authority (`authority_host` unset, or naming this Mac) behaves exactly as before; this is opt-in and single-Mac setups are unchanged.
+- **Fail closed:** if the authority can't be reached, a physical claim is refused rather than quietly leased locally (which would defeat the point). Wait and retry, claim on the authority itself, or use `--force-local` to lease on this Mac alone.
+- A remote Mac's lease ends by `release` or TTL. The authority can't see another Mac's disk, so a deleted worktree there doesn't free the lease the way it does locally — rely on the TTL, or release explicitly.
+- ssh must reach the authority non-interactively (key auth; Tailscale MagicDNS names work). If simlease isn't on its `PATH` there, set `--remote-command /path/to/simlease` in `config`.
+
 ## Using it with AI agents
 
 **Claude Code:** this repo ships a ready-made skill. Copy it and every session picks it up automatically:
@@ -131,10 +159,11 @@ SimLease.app is a tiny menubar-only app that watches the lease registry:
 | Command | Behavior |
 |---|---|
 | `simlease claim` | Claim/reuse a simulator for this directory. `--label` (default: git branch), `--agent`, `--device "iPhone 17 Pro"`, `--ttl 2h`, `--no-rename`, `--no-boot`, `--json`. Prints the UDID on stdout. |
-| `simlease claim --physical` | Claim/reuse a physical iPhone or iPad for this directory. `--device "<name or UDID>"`, `--wait 15m` to queue for a busy device, plus `--label`, `--agent`, `--ttl`, `--json`. Prints the hardware UDID on stdout. |
+| `simlease claim --physical` | Claim/reuse a physical iPhone or iPad for this directory. `--device "<name or UDID>"`, `--wait 15m` to queue for a busy device, `--force-local` to skip the authority, plus `--label`, `--agent`, `--ttl`, `--json`. Prints the hardware UDID on stdout. |
 | `simlease release` | Free this directory's sim and device (or `--udid` / `--label`; `--physical` or `--simulator` for one). Restores the original simulator name; deletes sims SimLease created. |
 | `simlease renew` | Extend this directory's leases (default `--ttl 2h`). Call it from build scripts as a heartbeat. |
-| `simlease status` | Show the leases (task, device, state, agent, time left), the free simulators in the order a claim would take them, and the leased and free physical devices. `--leased` / `--available` to show one section, `--json` for machines. |
+| `simlease status` | Show the leases (task, device, state, agent, time left), the free simulators in the order a claim would take them, and the leased and free physical devices (with the Mac holding each one). `--leased` / `--available` to show one section, `--json` for machines. |
+| `simlease config` | Show cross-machine settings, or set them: `--authority <host>` (the Mac that arbitrates physical leases; `""` clears it), `--remote-command <path>`. |
 | `simlease gc` | Reap expired leases and leases whose working directory is gone. |
 | `simlease focus <label\|udid>` | Bring that simulator's window to the front (omit the argument for this directory's sim). |
 
@@ -144,6 +173,7 @@ SimLease.app is a tiny menubar-only app that watches the lease registry:
 - Claims are serialized through an atomic `mkdir` lock (`~/.simlease/lock`) with stale-lock stealing, so simultaneous claims from parallel agents always get distinct devices.
 - Allocation is sticky: the same directory re-claims the same warm device (your app stays installed). Otherwise it takes a free device, preferring the newest iPhone Pros; if everything is taken it creates a fresh simulator on the latest iOS runtime.
 - Every lease has a TTL (default 2h). A crashed agent's lease expires and the device returns to the pool — GC restores its name automatically.
+- With an `authority_host` configured (`~/.simlease/config.json`), physical claims are forwarded to that Mac over ssh and arbitrated against its registry and lock, so the single serialization point spans Macs. Each lease records its owning Mac (`host`); simulator leases are always local. No authority means every Mac is on its own, as before.
 
 ## FAQ
 

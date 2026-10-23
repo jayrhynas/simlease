@@ -47,6 +47,7 @@ xcrun devicectl device install app --device "$DEVICE_ID" path/to/MyApp.app
 - A device can't be shared or cloned. If another task holds it, the claim fails and names the holder. Don't take it anyway: tell the human who holds it, or queue with `--wait 15m` when the wait is reasonable.
 - `simlease release --physical` hands just the device back while keeping your simulator. Release it as soon as you're done testing on device. The human is likely waiting for it.
 - Devices are never renamed, so `simlease status` (or the menubar) is how the human sees which task is on the phone.
+- **Across Macs:** when an authority is configured (`simlease config` shows it), physical claims are coordinated with the other Macs automatically — no extra steps. A busy message may name another Mac (`@jayson-m1`), and `status` shows which Mac holds the phone. If a claim fails with "can't reach the device-lease authority," that's the fail-closed guard: the coordinating Mac is unreachable. Wait and retry or tell the human — don't reach for `--force-local` (it leases on this Mac alone, bypassing coordination) unless the human asks.
 
 ## Build integration
 
