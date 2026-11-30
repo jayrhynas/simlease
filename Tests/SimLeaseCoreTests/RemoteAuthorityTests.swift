@@ -125,4 +125,19 @@ final class RemoteAuthorityTests: XCTestCase {
             XCTAssertTrue(remoteCommand.contains(token), "missing \(token) in: \(remoteCommand)")
         }
     }
+
+    func testNothingToReleaseNamesThisMac() {
+        XCTAssertEqual(Config().nothingToReleaseMessage(me: "jayson-mini", checkedAuthority: false),
+                       "simlease: nothing to release on jayson-mini")
+        // this Mac is the authority: nothing was forwarded, so no authority to name
+        XCTAssertEqual(config.nothingToReleaseMessage(me: "mini", checkedAuthority: true),
+                       "simlease: nothing to release on mini")
+    }
+
+    func testNothingToReleaseNamesTheAuthorityItAsked() {
+        XCTAssertEqual(config.nothingToReleaseMessage(me: "m5", checkedAuthority: true),
+                       "simlease: nothing to release on m5 (device leases checked on authority mini)")
+        XCTAssertEqual(config.nothingToReleaseMessage(me: "m5", checkedAuthority: false),
+                       "simlease: nothing to release on m5")
+    }
 }

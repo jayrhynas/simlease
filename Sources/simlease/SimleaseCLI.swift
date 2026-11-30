@@ -306,7 +306,7 @@ struct Release: ParsableCommand {
             stderrPrint("🧹 Released 📱 \(remote.device ?? "device") (\"\(remote.label ?? "")\") on \(config.authorityHost ?? "authority")")
             released = true
         }
-        if !released { stderrPrint("simlease: nothing to release") }
+        if !released { stderrPrint(config.nothingToReleaseMessage(me: me, checkedAuthority: remote != nil)) }
     }
 }
 

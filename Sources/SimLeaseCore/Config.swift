@@ -72,6 +72,17 @@ public struct Config: Equatable {
         return authority.caseInsensitiveCompare(me) == .orderedSame
     }
 
+    /// What `release` says when nothing matched. It names the Mac that looked (and the
+    /// authority, when physical leases were checked there), since a shell that is
+    /// quietly ssh'd into another Mac otherwise looks like a release that lost a lease.
+    public func nothingToReleaseMessage(me: String, checkedAuthority: Bool) -> String {
+        var message = "simlease: nothing to release on \(me)"
+        if checkedAuthority, let authority = authorityHost, !authority.isEmpty, !isAuthority(me: me) {
+            message += " (device leases checked on authority \(authority))"
+        }
+        return message
+    }
+
     private struct Stored: Codable {
         var authorityHost: String?
         var remoteCommand: String?
