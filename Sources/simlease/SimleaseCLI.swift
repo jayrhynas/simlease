@@ -189,7 +189,7 @@ extension Claim {
                 return try Allocator(localHost: me).claimDevice(request, devices: devices)
             }
             // Client: discover our own reachable devices, let the authority arbitrate them.
-            let discovered = Devicectl().devices()
+            let discovered = Devicectl().wokenDevices()
             return try RemoteAuthority(config: config, me: me).claimDevice(request, devices: discovered)
         }
 

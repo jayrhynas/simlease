@@ -72,6 +72,12 @@ final class DeviceLeaseTests: XCTestCase {
         XCTAssertFalse(devices.first { $0.udid == "OLD" }!.reachable)
     }
 
+    func testWakingProbesOnlyUnreachableDevices() {
+        _ = Devicectl(runner: runner).wokenDevices()
+        let probed = runner.calls.filter { $0.contains("details") }.compactMap(\.last)
+        XCTAssertEqual(probed, ["OLD"])
+    }
+
     func testDevicectlFailureMeansNoDevices() {
         runner.setResponse("xcrun devicectl list devices", ProcessResult(status: 1, stdout: "", stderr: "no xcode"))
         XCTAssertEqual(Devicectl(runner: runner).devices(), [])

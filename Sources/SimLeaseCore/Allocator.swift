@@ -339,10 +339,11 @@ public struct Allocator {
     /// always happens here, on whichever Mac holds the registry.
     public func claimDevice(_ request: DeviceClaimRequest,
                             devices: [PhysicalDevice]? = nil) throws -> DeviceClaimResult {
-        try withLock {
+        // woken outside the lock: waking can take seconds, and other claims wait on it
+        let paired = devices ?? devicectl.wokenDevices()
+        return try withLock {
             var registry = try RegistryStore.load(at: paths.registry)
             _ = reap(&registry, present: try simctl.devices(availableOnly: false))
-            let paired = devices ?? devicectl.devices()
             let matches: (PhysicalDevice) -> Bool = { device in
                 guard let wanted = request.device else { return true }
                 return device.name == wanted || device.udid.caseInsensitiveCompare(wanted) == .orderedSame

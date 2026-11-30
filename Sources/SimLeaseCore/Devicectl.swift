@@ -41,6 +41,22 @@ public struct Devicectl {
         return Devicectl.parse(Data(result.stdout.utf8))
     }
 
+    /// Paired devices for a claim, after waking any that aren't reachable yet.
+    /// A Wi-Fi device's tunnel drops when idle, leaving it "available (paired)"
+    /// though an install would bring it straight back; one request to each such
+    /// device (in parallel, `timeout` seconds at most) reopens the tunnel, and the
+    /// devices are listed again. Status listings skip this: it can take seconds.
+    public func wokenDevices(timeout: Int = 10) -> [PhysicalDevice] {
+        let listed = devices()
+        let asleep = listed.filter { !$0.reachable }.map(\.udid)
+        guard !asleep.isEmpty else { return listed }
+        DispatchQueue.concurrentPerform(iterations: asleep.count) { index in
+            _ = try? runner.run(["xcrun", "devicectl", "--timeout", String(timeout), "-q",
+                                 "device", "info", "details", "--device", asleep[index]])
+        }
+        return devices()
+    }
+
     static func parse(_ data: Data) -> [PhysicalDevice] {
         let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
         let list = (json["result"] as? [String: Any])?["devices"] as? [[String: Any]] ?? []
