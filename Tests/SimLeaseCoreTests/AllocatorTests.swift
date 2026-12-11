@@ -101,6 +101,111 @@ final class AllocatorTests: XCTestCase {
         })
     }
 
+    /// Two iPhone Duos (one a hand-made "(2)") on the Duo's own runtime, plus an iPhone 17 Pro.
+    func stubDuos(_ duos: [(String, String)]) {
+        let items = duos.map {
+            #"{"udid": "\#($0.0)", "name": "\#($0.1)", "state": "Shutdown", "isAvailable": true, "deviceTypeIdentifier": "dt-duo"}"#
+        }.joined(separator: ",")
+        let json = #"""
+        {"devices": {
+          "rt-27-2": [{"udid": "AAA", "name": "iPhone 17 Pro", "state": "Shutdown", "isAvailable": true, "deviceTypeIdentifier": "dt-17-pro"}],
+          "rt-27-2-iPhone19-4": [\#(items)]}}
+        """#
+        runner.setResponse("xcrun simctl list -j devices available",
+                           ProcessResult(status: 0, stdout: json, stderr: ""))
+        runner.setResponse("xcrun simctl list -j devices",
+                           ProcessResult(status: 0, stdout: json, stderr: ""))
+        runner.setResponse("xcrun simctl list -j devicetypes", ProcessResult(status: 0, stdout: #"""
+            {"devicetypes": [{"name": "iPhone 17 Pro", "identifier": "dt-17-pro"},
+                             {"name": "iPhone Duo", "identifier": "dt-duo"}]}
+            """#, stderr: ""))
+        runner.setResponse("xcrun simctl list -j runtimes",
+                           ProcessResult(status: 0, stdout: SimctlTests.runtimesJSON, stderr: ""))
+        runner.setResponse("xcrun simctl create", ProcessResult(status: 0, stdout: "NEW\n", stderr: ""))
+    }
+
+    func named(_ label: String, _ device: String, workdir: String) -> ClaimRequest {
+        ClaimRequest(label: label, agent: "claude-code", workdir: wt(workdir), deviceName: device)
+    }
+
+    func createCall() -> [String]? {
+        runner.calls.first { Array($0.prefix(3)) == ["xcrun", "simctl", "create"] }
+    }
+
+    func testAllDuosTakenCreatesOneOnTheDuoRuntime() throws {
+        stubDuos([("DUO1", "iPhone Duo")])
+        let alloc = makeAllocator()
+        XCTAssertEqual(try alloc.claim(named("A", "iPhone Duo", workdir: "wt-a")).udid, "DUO1")
+        let second = try alloc.claim(named("B", "iPhone Duo", workdir: "wt-b"))
+        XCTAssertTrue(second.created)
+        XCTAssertEqual(second.deviceName, "iPhone Duo")
+        XCTAssertEqual(createCall(),
+                       ["xcrun", "simctl", "create", "🔒 B · iPhone Duo", "dt-duo", "rt-27-2-iPhone19-4"])
+    }
+
+    func testOrdinaryDeviceStillCreatedOnTheGenericRuntime() throws {
+        stubDuos([("DUO1", "iPhone Duo")])
+        let alloc = makeAllocator()
+        _ = try alloc.claim(named("A", "iPhone 17 Pro", workdir: "wt-a"))
+        _ = try alloc.claim(named("B", "iPhone 17 Pro", workdir: "wt-b"))
+        XCTAssertEqual(createCall(),
+                       ["xcrun", "simctl", "create", "🔒 B · iPhone 17 Pro", "dt-17-pro", "rt-27-2"])
+    }
+
+    func testNamedClaimTakesAFreeHandMadeClone() throws {
+        stubDuos([("DUO1", "iPhone Duo"), ("DUO2", "iPhone Duo (2)")])
+        let alloc = makeAllocator()
+        XCTAssertEqual(try alloc.claim(named("A", "iPhone Duo", workdir: "wt-a")).udid, "DUO1")
+        let second = try alloc.claim(named("B", "iPhone Duo", workdir: "wt-b"))
+        XCTAssertEqual(second.udid, "DUO2")
+        XCTAssertEqual(second.deviceName, "iPhone Duo (2)")
+        XCTAssertFalse(second.created)
+        XCTAssertNil(createCall())
+    }
+
+    func testExactNameBeatsAClone() throws {
+        stubDuos([("DUO1", "iPhone Duo (2)"), ("DUO2", "iPhone Duo")])
+        XCTAssertEqual(try makeAllocator().claim(named("A", "iPhone Duo", workdir: "wt-a")).udid, "DUO2")
+    }
+
+    func testCloneNameClaimTakesOnlyThatClone() throws {
+        stubDuos([("DUO1", "iPhone Duo"), ("DUO2", "iPhone Duo (2)")])
+        XCTAssertEqual(try makeAllocator().claim(named("A", "iPhone Duo (2)", workdir: "wt-a")).udid, "DUO2")
+    }
+
+    func testBusyCloneNameCreatesAnotherOfItsDeviceType() throws {
+        stubDuos([("DUO1", "iPhone Duo"), ("DUO2", "iPhone Duo (2)")])
+        let alloc = makeAllocator()
+        _ = try alloc.claim(named("A", "iPhone Duo (2)", workdir: "wt-a"))
+        let second = try alloc.claim(named("B", "iPhone Duo (2)", workdir: "wt-b"))
+        XCTAssertTrue(second.created)
+        XCTAssertEqual(second.deviceName, "iPhone Duo")
+        XCTAssertEqual(createCall(),
+                       ["xcrun", "simctl", "create", "🔒 B · iPhone Duo", "dt-duo", "rt-27-2-iPhone19-4"])
+    }
+
+    func testNoRuntimeForTheDeviceTypeIsNoDeviceAvailable() throws {
+        stubDuos([("DUO1", "iPhone Duo")])
+        runner.setResponse("xcrun simctl list -j runtimes", ProcessResult(status: 0, stdout: #"""
+            {"runtimes": [{"identifier": "rt-27-2", "name": "iOS 27.2", "version": "27.2", "isAvailable": true,
+                           "supportedDeviceTypes": [{"identifier": "dt-17-pro"}]}]}
+            """#, stderr: ""))
+        let alloc = makeAllocator()
+        _ = try alloc.claim(named("A", "iPhone Duo", workdir: "wt-a"))
+        XCTAssertThrowsError(try alloc.claim(named("B", "iPhone Duo", workdir: "wt-b"))) { error in
+            XCTAssertTrue("\(error)".contains("no available iOS runtime supports iPhone Duo"), "\(error)")
+        }
+        XCTAssertNil(createCall())
+    }
+
+    func testCloneBase() {
+        XCTAssertEqual(Allocator.cloneBase("iPhone Duo (2)"), "iPhone Duo")
+        XCTAssertEqual(Allocator.cloneBase("iPhone Duo (12)"), "iPhone Duo")
+        XCTAssertNil(Allocator.cloneBase("iPhone Duo"))
+        XCTAssertNil(Allocator.cloneBase("iPhone SE (3rd generation)"))
+        XCTAssertNil(Allocator.cloneBase("iPhone Duo ()"))
+    }
+
     func testReleaseRestoresNameAndDeletesOnlyCreatedSims() throws {
         let alloc = makeAllocator()
         _ = try alloc.claim(req("APP-1"))

@@ -158,7 +158,7 @@ SimLease.app is a tiny menubar-only app that watches the lease registry:
 
 | Command | Behavior |
 |---|---|
-| `simlease claim` | Claim/reuse a simulator for this directory. `--label` (default: git branch), `--agent`, `--device "iPhone 17 Pro"`, `--ttl 2h`, `--no-rename`, `--no-boot`, `--json`. Prints the UDID on stdout. |
+| `simlease claim` | Claim/reuse a simulator for this directory. `--label` (default: git branch), `--agent`, `--device "iPhone 17 Pro"` (also takes a hand-made clone such as "iPhone 17 Pro (2)"; naming a busy clone creates another of its type), `--ttl 2h`, `--no-rename`, `--no-boot`, `--json`. Prints the UDID on stdout. |
 | `simlease claim --physical` | Claim/reuse a physical iPhone or iPad for this directory. `--device "<name or UDID>"`, `--wait 15m` to queue for a busy device, `--force-local` to skip the authority, plus `--label`, `--agent`, `--ttl`, `--json`. Prints the hardware UDID on stdout. |
 | `simlease release` | Free this directory's sim and device (or `--udid` / `--label`; `--physical` or `--simulator` for one). Restores the original simulator name; deletes sims SimLease created. |
 | `simlease renew` | Extend this directory's leases (default `--ttl 2h`). Call it from build scripts as a heartbeat. |
@@ -171,7 +171,7 @@ SimLease.app is a tiny menubar-only app that watches the lease registry:
 
 - The registry is a single JSON file at `~/.simlease/registry.json` — the CLI and the app share it, and you can read it yourself. Set `SIMLEASE_HOME` to point the CLI at a scratch registry directory.
 - Claims are serialized through an atomic `mkdir` lock (`~/.simlease/lock`) with stale-lock stealing, so simultaneous claims from parallel agents always get distinct devices.
-- Allocation is sticky: the same directory re-claims the same warm device (your app stays installed). Otherwise it takes a free device, preferring the newest iPhone Pros; if everything is taken it creates a fresh simulator on the latest iOS runtime.
+- Allocation is sticky: the same directory re-claims the same warm device (your app stays installed). Otherwise it takes a free device, preferring the newest iPhone Pros; if everything is taken it creates a fresh simulator on the newest iOS runtime that supports its device type (a device with a runtime of its own, like the iPhone Duo, gets that runtime).
 - Every lease has a TTL (default 2h). A crashed agent's lease expires and the device returns to the pool — GC restores its name automatically.
 - With an `authority_host` configured (`~/.simlease/config.json`), physical claims are forwarded to that Mac over ssh and arbitrated against its registry and lock, so the single serialization point spans Macs. Each lease records its owning Mac (`host`); simulator leases are always local. No authority means every Mac is on its own, as before.
 

@@ -65,6 +65,8 @@ public struct Device: Equatable {
     public let state: String
     public let runtime: String
     public let isAvailable: Bool
+    /// The simulator's device type identifier; nil when simctl doesn't report it.
+    public let deviceTypeID: String?
 }
 
 public enum SimctlError: Error, CustomStringConvertible {
@@ -102,7 +104,8 @@ public struct Simctl {
                     name: entry["name"] as? String ?? "?",
                     state: entry["state"] as? String ?? "?",
                     runtime: runtime,
-                    isAvailable: entry["isAvailable"] as? Bool ?? true))
+                    isAvailable: entry["isAvailable"] as? Bool ?? true,
+                    deviceTypeID: entry["deviceTypeIdentifier"] as? String))
             }
         }
         return result.sorted { $0.udid < $1.udid }
@@ -135,36 +138,51 @@ public struct Simctl {
         return result.status == 0
     }
 
-    public func preferredDeviceType(from preferred: [String]) throws -> (name: String, id: String)? {
+    public func deviceTypes() throws -> [(name: String, id: String)] {
         let list = try listJSON("devicetypes")["devicetypes"] as? [[String: Any]] ?? []
-        var byName: [String: String] = [:]
-        for deviceType in list {
-            if let name = deviceType["name"] as? String, let id = deviceType["identifier"] as? String {
-                byName[name] = id
-            }
+        return list.compactMap { deviceType in
+            guard let name = deviceType["name"] as? String,
+                  let id = deviceType["identifier"] as? String else { return nil }
+            return (name, id)
         }
-        for name in preferred {
-            if let id = byName[name] { return (name, id) }
-        }
-        for deviceType in list {
-            if let name = deviceType["name"] as? String, name.contains("iPhone"),
-               let id = deviceType["identifier"] as? String {
-                return (name, id)
-            }
-        }
-        return nil
     }
 
-    public func latestIOSRuntime() throws -> String? {
+    public func preferredDeviceType(from preferred: [String]) throws -> (name: String, id: String)? {
+        let types = try deviceTypes()
+        for name in preferred {
+            if let match = types.first(where: { $0.name == name }) { return match }
+        }
+        return types.first { $0.name.contains("iPhone") }
+    }
+
+    /// The newest available iOS runtime that can run `deviceTypeID`.
+    ///
+    /// Some devices only run on a runtime of their own: the iPhone Duo needs
+    /// `iOS-27-2-iPhone19-4`, whose `supportedDeviceTypes` lists only the Duo, while the
+    /// generic `iOS-27-2` of the same version doesn't list it, so `simctl create` on the
+    /// generic one fails with "Incompatible device". Among runtimes of the same version,
+    /// prefers the one most of `inUse` (the runtimes existing simulators of this type run)
+    /// names. A runtime that doesn't report `supportedDeviceTypes` is assumed to support
+    /// every device type.
+    public func runtime(for deviceTypeID: String, inUse: [String] = []) throws -> String? {
         let list = try listJSON("runtimes")["runtimes"] as? [[String: Any]] ?? []
-        return list
-            .filter {
-                ($0["isAvailable"] as? Bool ?? false) && ($0["name"] as? String ?? "").hasPrefix("iOS")
+        let uses = Dictionary(inUse.map { ($0, 1) }, uniquingKeysWith: +)
+        let candidates: [(id: String, version: String)] = list.compactMap { runtime in
+            guard runtime["isAvailable"] as? Bool ?? false,
+                  (runtime["name"] as? String ?? "").hasPrefix("iOS"),
+                  let id = runtime["identifier"] as? String else { return nil }
+            if let supported = runtime["supportedDeviceTypes"] as? [[String: Any]],
+               !supported.contains(where: { $0["identifier"] as? String == deviceTypeID }) {
+                return nil
             }
-            .sorted {
-                ($0["version"] as? String ?? "").compare(
-                    $1["version"] as? String ?? "", options: .numeric) == .orderedDescending
-            }
-            .first?["identifier"] as? String
+            return (id, runtime["version"] as? String ?? "")
+        }
+        return candidates.sorted { left, right in
+            let byVersion = left.version.compare(right.version, options: .numeric)
+            if byVersion != .orderedSame { return byVersion == .orderedDescending }
+            let leftUses = uses[left.id, default: 0], rightUses = uses[right.id, default: 0]
+            if leftUses != rightUses { return leftUses > rightUses }
+            return left.id < right.id
+        }.first?.id
     }
 }

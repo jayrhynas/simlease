@@ -193,6 +193,33 @@ public struct Allocator {
     }
 
     /// Lower is claimed first: named preferences, then any iPhone, then the rest.
+    /// "iPhone Duo (2)" -> "iPhone Duo": the name Simulator and `simctl clone` give a
+    /// second simulator of a type. Nil for a name without a numbered suffix.
+    static func cloneBase(_ name: String) -> String? {
+        guard name.hasSuffix(")"), let open = name.range(of: " (", options: .backwards) else { return nil }
+        let digits = name[open.upperBound..<name.index(before: name.endIndex)]
+        guard !digits.isEmpty, digits.allSatisfy({ $0.isASCII && $0.isNumber }) else { return nil }
+        return String(name[..<open.lowerBound])
+    }
+
+    /// The device type to create when nothing free matches the claim. A named claim may
+    /// name a simulator rather than a device type ("iPhone Duo (2)", or any hand-renamed
+    /// one): then it gets another simulator of the type that one runs.
+    func deviceTypeToCreate(_ wanted: String?, present: [Device],
+                            registry: Registry) throws -> (name: String, id: String)? {
+        guard let wanted else { return try simctl.preferredDeviceType(from: preferred) }
+        let types = try simctl.deviceTypes()
+        if let exact = types.first(where: { $0.name == wanted }) { return exact }
+        let named = present.first {
+            $0.name == wanted || registry.leases[$0.udid]?.originalName == wanted
+        }
+        if let id = named?.deviceTypeID, let type = types.first(where: { $0.id == id }) { return type }
+        if let base = Allocator.cloneBase(wanted), let type = types.first(where: { $0.name == base }) {
+            return type
+        }
+        return try simctl.preferredDeviceType(from: [wanted])
+    }
+
     static func rank(_ name: String, in preferred: [String]) -> Int {
         if let index = preferred.firstIndex(of: name) { return index }
         return name.contains("iPhone") ? preferred.count : preferred.count + 1
@@ -295,9 +322,9 @@ public struct Allocator {
 
             let free = claimOrder(try simctl.devices(availableOnly: true)
                 .filter { $0.isAvailable && registry.leases[$0.udid] == nil })
-            let order = request.deviceName.map { [$0] } ?? preferred
             let chosen: Device? = if let name = request.deviceName {
-                free.first { $0.name == name }
+                // An exact name first, then a hand-made clone of it ("iPhone Duo (2)").
+                free.first { $0.name == name } ?? free.first { Allocator.cloneBase($0.name) == name }
             } else {
                 free.first
             }
@@ -317,10 +344,15 @@ public struct Allocator {
                                    reused: false, created: false)
             }
 
-            guard let deviceType = try simctl.preferredDeviceType(from: order),
-                  let runtime = try simctl.latestIOSRuntime() else {
+            guard let deviceType = try deviceTypeToCreate(request.deviceName, present: present,
+                                                          registry: registry) else {
                 throw AllocatorError.noDeviceAvailable(
-                    "no device type or iOS runtime found; active leases: \(registry.leases.count)")
+                    "no device type found; active leases: \(registry.leases.count)")
+            }
+            let inUse = present.filter { $0.deviceTypeID == deviceType.id }.map(\.runtime)
+            guard let runtime = try simctl.runtime(for: deviceType.id, inUse: inUse) else {
+                throw AllocatorError.noDeviceAvailable(
+                    "no available iOS runtime supports \(deviceType.name); active leases: \(registry.leases.count)")
             }
             let name = Allocator.lockedName(label: request.label, original: deviceType.name)
             let udid = try simctl.create(name: name, deviceTypeID: deviceType.id, runtimeID: runtime)
