@@ -582,7 +582,7 @@ func reportAudio(_ outcome: SimAudio.Outcome, quietWhenMuted: Bool = false) {
     case .audible:
         if SimAudio.muteOutput() != nil { stderrPrint("🔊 Audio plays on this Mac's default output") }
     case .muteDeviceMissing(let uid):
-        stderrPrint("simlease: \(uid) isn't an audio output on this Mac, so simulator audio still plays on the speakers. Install BlackHole (brew install blackhole-2ch), or set SIMLEASE_MUTE_OUTPUT.")
+        stderrPrint("simlease: \(uid) isn't an audio output on this Mac, so simlease can't mute this simulator. Install BlackHole (brew install blackhole-2ch), or set SIMLEASE_MUTE_OUTPUT.")
     case .failed(let message):
         stderrPrint("simlease: couldn't route simulator audio (non-fatal): \(message)")
     }

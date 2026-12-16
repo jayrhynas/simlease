@@ -139,6 +139,13 @@ cp -r skills/simlease your-project/.claude/skills/
 
 Each agent (or worktree, or session) claims from its own working directory, and the lease is keyed to that directory — parallel agents can't take each other's devices.
 
+### Muted by default
+
+Simulator audio makes a Mac's speakers pop and crackle, so a claim routes the simulator's audio to [BlackHole 2ch](https://github.com/ExistentialAudio/BlackHole), a silent virtual device (`brew install blackhole-2ch`). Each claim sets it again right after the boot, since a new or erased simulator starts on the Mac's speakers.
+
+- `simlease claim --audible` or `simlease audio on` plays a leased simulator through the Mac's default output; `simlease audio off` mutes it again. The setting sticks to the lease, so re-claims keep it, and the next lease on that simulator starts muted. `simlease status` marks audible leases 🔊.
+- Without BlackHole installed, claims warn and leave the audio alone. `SIMLEASE_MUTE_OUTPUT=<device UID>` mutes to another device (`xcrun simctl io <udid> enumerate` lists the UIDs); set it empty to turn muting off.
+
 ## The menubar board
 
 SimLease.app is a tiny menubar-only app that watches the lease registry:
@@ -158,13 +165,14 @@ SimLease.app is a tiny menubar-only app that watches the lease registry:
 
 | Command | Behavior |
 |---|---|
-| `simlease claim` | Claim/reuse a simulator for this directory. `--label` (default: git branch), `--agent`, `--device "iPhone 17 Pro"` (also takes a hand-made clone such as "iPhone 17 Pro (2)"; naming a busy clone creates another of its type), `--ttl 2h`, `--no-rename`, `--no-boot`, `--json`. Prints the UDID on stdout. |
+| `simlease claim` | Claim/reuse a simulator for this directory. `--label` (default: git branch), `--agent`, `--device "iPhone 17 Pro"` (also takes a hand-made clone such as "iPhone 17 Pro (2)"; naming a busy clone creates another of its type), `--ttl 2h`, `--no-rename`, `--no-boot`, `--audible` (play audio on the Mac instead of muting it), `--json`. Prints the UDID on stdout. |
 | `simlease claim --physical` | Claim/reuse a physical iPhone or iPad for this directory. `--device "<name or UDID>"`, `--wait 15m` to queue for a busy device, `--force-local` to skip the authority, plus `--label`, `--agent`, `--ttl`, `--json`. Prints the hardware UDID on stdout. |
 | `simlease release` | Free this directory's sim and device (or `--udid` / `--label`; `--physical` or `--simulator` for one). Restores the original simulator name; deletes sims SimLease created. |
 | `simlease renew` | Extend this directory's leases (default `--ttl 2h`). Call it from build scripts as a heartbeat. |
 | `simlease status` | Show the leases (task, device, state, agent, time left), the free simulators in the order a claim would take them, and the leased and free physical devices (with the Mac holding each one). `--leased` / `--available` to show one section, `--json` for machines. |
 | `simlease config` | Show cross-machine settings, or set them: `--authority <host>` (the Mac that arbitrates physical leases; `""` clears it), `--remote-command <path>`. |
 | `simlease gc` | Reap expired leases and leases whose working directory is gone. |
+| `simlease audio [on\|off\|status] [label\|udid]` | Play a leased simulator's audio on the Mac (`on`), mute it to BlackHole (`off`), or show its setting and current route (default). Omit the target for this directory's sim. |
 | `simlease focus <label\|udid>` | Bring that simulator's window to the front (omit the argument for this directory's sim). |
 
 ## How it works

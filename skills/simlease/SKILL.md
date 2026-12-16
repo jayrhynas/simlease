@@ -33,6 +33,14 @@ This machine uses [SimLease](https://github.com/alexissan/simlease) to coordinat
 
 6. **Check the board when confused:** `simlease status` shows every lease (task, device, agent, time left) and the unleased simulators still free — `simlease status --available` lists just the free pool. `simlease focus` brings your simulator's window to the front for the human.
 
+## Audio
+
+Claimed simulators are muted: their audio goes to BlackHole 2ch, because simulator audio makes the Mac's speakers pop. Leave it that way for unattended runs.
+
+- When the human wants to hear the app, run `simlease audio on` (or claim with `--audible`). It sticks to the lease across re-claims. Run `simlease audio off` once they're done listening.
+- `simlease audio` shows the setting and where the audio actually goes.
+- If a claim warns that BlackHole isn't installed, tell the human. Don't install it yourself.
+
 ## Physical devices
 
 Installing on a real iPhone or iPad needs a lease too — otherwise parallel worktrees install over each other and the human can't tell which branch is on the phone.
