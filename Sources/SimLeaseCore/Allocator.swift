@@ -25,15 +25,20 @@ public struct ClaimRequest {
     public var deviceName: String?
     public var ttl: TimeInterval
     public var rename: Bool
+    /// Whether the simulator's audio plays on the Mac. Nil keeps a reused lease's
+    /// setting; a new lease starts muted.
+    public var audible: Bool?
 
     public init(label: String, agent: String, workdir: String,
-                deviceName: String? = nil, ttl: TimeInterval = 7200, rename: Bool = true) {
+                deviceName: String? = nil, ttl: TimeInterval = 7200, rename: Bool = true,
+                audible: Bool? = nil) {
         self.label = label
         self.agent = agent
         self.workdir = workdir
         self.deviceName = deviceName
         self.ttl = ttl
         self.rename = rename
+        self.audible = audible
     }
 }
 
@@ -83,6 +88,8 @@ public struct ClaimResult {
     public let deviceName: String
     public let reused: Bool
     public let created: Bool
+    /// The lease's audio setting after the claim.
+    public var audible: Bool = false
 }
 
 public enum AllocatorError: Error, CustomStringConvertible {
@@ -310,6 +317,7 @@ public struct Allocator {
                 renewed.label = request.label
                 renewed.agent = request.agent
                 renewed.expiresAt = now().addingTimeInterval(request.ttl)
+                if let audible = request.audible { renewed.audible = audible }
                 registry.leases[udid] = renewed
                 try RegistryStore.save(registry, to: paths.registry)
                 if renewed.renamed {
@@ -317,7 +325,7 @@ public struct Allocator {
                                                                  original: renewed.originalName))
                 }
                 return ClaimResult(udid: udid, deviceName: renewed.originalName,
-                                   reused: true, created: false)
+                                   reused: true, created: false, audible: renewed.isAudible)
             }
 
             let free = claimOrder(try simctl.devices(availableOnly: true)
@@ -333,7 +341,8 @@ public struct Allocator {
                 let lease = Lease(label: request.label, agent: request.agent,
                                   workdir: request.workdir, originalName: device.name,
                                   renamed: request.rename, created: false,
-                                  claimedAt: now(), expiresAt: now().addingTimeInterval(request.ttl))
+                                  claimedAt: now(), expiresAt: now().addingTimeInterval(request.ttl),
+                                  audible: request.audible ?? false)
                 registry.leases[device.udid] = lease
                 try RegistryStore.save(registry, to: paths.registry)
                 if request.rename {
@@ -341,7 +350,7 @@ public struct Allocator {
                                                                         original: device.name))
                 }
                 return ClaimResult(udid: device.udid, deviceName: device.name,
-                                   reused: false, created: false)
+                                   reused: false, created: false, audible: lease.isAudible)
             }
 
             guard let deviceType = try deviceTypeToCreate(request.deviceName, present: present,
@@ -359,9 +368,25 @@ public struct Allocator {
             registry.leases[udid] = Lease(
                 label: request.label, agent: request.agent, workdir: request.workdir,
                 originalName: deviceType.name, renamed: true, created: true,
-                claimedAt: now(), expiresAt: now().addingTimeInterval(request.ttl))
+                claimedAt: now(), expiresAt: now().addingTimeInterval(request.ttl),
+                audible: request.audible ?? false)
             try RegistryStore.save(registry, to: paths.registry)
-            return ClaimResult(udid: udid, deviceName: deviceType.name, reused: false, created: true)
+            return ClaimResult(udid: udid, deviceName: deviceType.name, reused: false, created: true,
+                               audible: request.audible ?? false)
+        }
+    }
+
+    /// Marks a leased simulator audible or muted. Returns the updated lease, or nil
+    /// when `udid` has no simulator lease.
+    @discardableResult
+    public func setAudible(_ audible: Bool, udid: String) throws -> Lease? {
+        try withLock {
+            var registry = try RegistryStore.load(at: paths.registry)
+            guard var lease = registry.leases[udid] else { return nil }
+            lease.audible = audible
+            registry.leases[udid] = lease
+            try RegistryStore.save(registry, to: paths.registry)
+            return lease
         }
     }
 

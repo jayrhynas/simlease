@@ -57,6 +57,35 @@ final class AllocatorTests: XCTestCase {
         XCTAssertTrue(runner.calls.contains(["xcrun", "simctl", "rename", "AAA", "🔒 APP-1 · iPhone 17 Pro"]))
     }
 
+    func testNewLeaseStartsMutedAndAudibleSticksToReclaims() throws {
+        let allocator = makeAllocator()
+        let first = try allocator.claim(req("audio"))
+        XCTAssertFalse(first.audible)
+        var loud = req("audio")
+        loud.audible = true
+        XCTAssertTrue(try allocator.claim(loud).audible)
+        // A plain re-claim keeps the lease audible.
+        XCTAssertTrue(try allocator.claim(req("audio")).audible)
+        XCTAssertEqual(try loadRegistry().leases[first.udid]?.audible, true)
+        try allocator.setAudible(false, udid: first.udid)
+        XCTAssertFalse(try allocator.claim(req("audio")).audible)
+    }
+
+    func testReleasedSimulatorStartsMutedForTheNextLease() throws {
+        let allocator = makeAllocator()
+        var loud = req("audio")
+        loud.audible = true
+        let first = try allocator.claim(loud)
+        _ = try allocator.release(workdir: wt("wt-a"), udid: nil, label: nil)
+        let next = try allocator.claim(req("other", workdir: wt("wt-b")))
+        XCTAssertEqual(next.udid, first.udid)
+        XCTAssertFalse(next.audible)
+    }
+
+    func testSetAudibleWithoutLeaseReturnsNil() throws {
+        XCTAssertNil(try makeAllocator().setAudible(true, udid: "NOPE"))
+    }
+
     func testStickyReclaimSameWorkdirReusesAndRenews() throws {
         let alloc = makeAllocator()
         _ = try alloc.claim(req("APP-1"))

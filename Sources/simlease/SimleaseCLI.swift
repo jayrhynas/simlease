@@ -72,7 +72,7 @@ struct Simlease: ParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "simlease",
         abstract: "Lease iOS simulators and physical devices to AI agents — locks, task names and TTLs.",
-        subcommands: [Claim.self, Release.self, Renew.self, Status.self, GC.self, FocusCommand.self, ConfigCommand.self],
+        subcommands: [Claim.self, Release.self, Renew.self, Status.self, GC.self, FocusCommand.self, AudioCommand.self, ConfigCommand.self],
         defaultSubcommand: Claim.self)
 }
 
@@ -134,8 +134,11 @@ struct Claim: ParsableCommand {
     @Flag(help: "Print the full lease as JSON instead of just the UDID.")
     var json = false
 
-    @Flag(help: "Do not boot the simulator after claiming.")
+    @Flag(help: "Do not boot the simulator after claiming (its audio isn't routed either).")
     var noBoot = false
+
+    @Flag(help: "Play this simulator's audio on the Mac. Leases start muted (audio routed to BlackHole 2ch); this sticks to the lease until `simlease audio off`.")
+    var audible = false
 
     @Flag(help: "With --physical: lease on this Mac's own registry, ignoring the configured authority.")
     var forceLocal = false
@@ -147,6 +150,7 @@ struct Claim: ParsableCommand {
 
     func validate() throws {
         if !physical, wait != nil { throw ValidationError("--wait only applies to --physical claims") }
+        if physical, audible { throw ValidationError("--audible only applies to simulators") }
         if physical, noRename { throw ValidationError("--no-rename doesn't apply to --physical — devices are never renamed") }
     }
 
@@ -155,13 +159,16 @@ struct Claim: ParsableCommand {
         let request = ClaimRequest(
             label: label ?? defaultLabel(), agent: agent ?? defaultAgent(),
             workdir: currentWorkdir(), deviceName: device,
-            ttl: try parseTTL(ttl), rename: !noRename)
+            ttl: try parseTTL(ttl), rename: !noRename, audible: audible ? true : nil)
         let result = try Allocator().claim(request)
         let verb = result.created ? "Created" : (result.reused ? "Reusing" : "Assigned")
         stderrPrint("🔒 \(verb) \(result.deviceName) (\(result.udid.prefix(8))) for \"\(request.label)\"")
-        if !noBoot { Simctl().boot(result.udid) }
+        if !noBoot {
+            Simctl().boot(result.udid)
+            reportAudio(SimAudio().apply(result.udid, audible: result.audible), quietWhenMuted: result.reused)
+        }
         if json {
-            print(#"{"udid": "\#(result.udid)", "device": "\#(result.deviceName)", "label": "\#(request.label)", "reused": \#(result.reused), "created": \#(result.created)}"#)
+            print(#"{"udid": "\#(result.udid)", "device": "\#(result.deviceName)", "label": "\#(request.label)", "reused": \#(result.reused), "created": \#(result.created), "audible": \#(result.audible)}"#)
         } else {
             print(result.udid)
         }
@@ -416,7 +423,8 @@ struct Status: ParsableCommand {
                 print("leased (\(inventory.leased.count))")
                 for row in inventory.leased {
                     let state = row.state ?? "missing"
-                    print("  \(row.lease.label)  —  \(row.lease.originalName) [\(state)]  \(row.lease.agent)  \(remaining(row.lease))")
+                    let sound = row.lease.isAudible ? "  🔊" : ""
+                    print("  \(row.lease.label)  —  \(row.lease.originalName) [\(state)]  \(row.lease.agent)  \(remaining(row.lease))\(sound)")
                     print("      \(row.udid)  \(row.lease.workdir)")
                 }
             }
@@ -562,5 +570,69 @@ struct FocusCommand: ParsableCommand {
             ? Allocator.lockedName(label: match.lease.label, original: match.lease.originalName)
             : match.lease.originalName
         Focus.bringToFront(udid: match.udid, deviceDisplayName: title)
+    }
+}
+
+/// Tells the human where a simulator's audio went. A routine mute on a re-claim stays
+/// quiet, since agents re-claim before every build.
+func reportAudio(_ outcome: SimAudio.Outcome, quietWhenMuted: Bool = false) {
+    switch outcome {
+    case .muted:
+        if !quietWhenMuted { stderrPrint("🔇 Audio muted (routed to \(SimAudio.muteOutput() ?? "?"))") }
+    case .audible:
+        if SimAudio.muteOutput() != nil { stderrPrint("🔊 Audio plays on this Mac's default output") }
+    case .muteDeviceMissing(let uid):
+        stderrPrint("simlease: \(uid) isn't an audio output on this Mac, so simulator audio still plays on the speakers. Install BlackHole (brew install blackhole-2ch), or set SIMLEASE_MUTE_OUTPUT.")
+    case .failed(let message):
+        stderrPrint("simlease: couldn't route simulator audio (non-fatal): \(message)")
+    }
+}
+
+struct AudioCommand: ParsableCommand {
+    static let configuration = CommandConfiguration(
+        commandName: "audio",
+        abstract: "Play a leased simulator's audio on the Mac (on), mute it (off), or show its route.",
+        discussion: """
+            Leased simulators start muted: their audio goes to BlackHole 2ch, since \
+            simulator audio makes the Mac's speakers pop. The setting sticks to the lease, \
+            so later claims from the same directory keep it. SIMLEASE_MUTE_OUTPUT picks \
+            another mute device by UID; set it empty to leave audio alone.
+            """)
+
+    enum Mode: String, ExpressibleByArgument, CaseIterable {
+        case on, off, status
+    }
+
+    @Argument(help: "on, off or status (default status).")
+    var mode: Mode = .status
+
+    @Argument(help: "Lease label or UDID (omit for this directory's sim).")
+    var target: String?
+
+    func run() throws {
+        let allocator = Allocator()
+        let workdir = currentWorkdir()
+        let match = try allocator.status().first { row in
+            guard let target else { return row.lease.workdir == workdir }
+            return row.udid == target || row.lease.label == target
+        }
+        guard let match else {
+            stderrPrint("simlease: no matching simulator lease")
+            throw ExitCode(1)
+        }
+        let audio = SimAudio()
+        switch mode {
+        case .status:
+            let setting = match.lease.isAudible ? "audible" : "muted"
+            print("\(match.lease.label): \(setting) — output \(audio.currentRoute(match.udid) ?? "unknown (not booted?)")")
+        case .on, .off:
+            let audible = mode == .on
+            try allocator.setAudible(audible, udid: match.udid)
+            guard match.state == "Booted" else {
+                stderrPrint("simlease: \(match.lease.label) is \(audible ? "audible" : "muted") from its next claim (it isn't booted)")
+                return
+            }
+            reportAudio(audio.apply(match.udid, audible: audible))
+        }
     }
 }

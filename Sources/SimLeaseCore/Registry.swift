@@ -16,10 +16,13 @@ public struct Lease: Codable, Equatable {
     /// authority can tell a remote lease from one of its own (it must not reap a
     /// remote lease just because the workdir isn't on its own disk).
     public var host: String?
+    /// True when this simulator's audio should play on the Mac (`claim --audible` or
+    /// `simlease audio on`). Nil or false: its output is muted (see SimAudio).
+    public var audible: Bool?
 
     public init(label: String, agent: String, workdir: String, originalName: String,
                 renamed: Bool, created: Bool, claimedAt: Date, expiresAt: Date,
-                host: String? = nil) {
+                host: String? = nil, audible: Bool? = nil) {
         self.label = label
         self.agent = agent
         self.workdir = workdir
@@ -29,7 +32,10 @@ public struct Lease: Codable, Equatable {
         self.claimedAt = claimedAt
         self.expiresAt = expiresAt
         self.host = host
+        self.audible = audible
     }
+
+    public var isAudible: Bool { audible ?? false }
 }
 
 public struct Registry: Codable, Equatable {
